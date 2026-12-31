@@ -133,6 +133,10 @@ def _apply_window_icon(title: str) -> None:
             bg_bgr = ctypes.c_int(0x00120B07)
             dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(bg_bgr), ctypes.sizeof(bg_bgr))
             dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(bg_bgr), ctypes.sizeof(bg_bgr))
+            fg_bgr = ctypes.c_int(0x00F9F5F1)
+            dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(fg_bgr), ctypes.sizeof(fg_bgr))
+            backdrop_none = ctypes.c_int(1)
+            dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(backdrop_none), ctypes.sizeof(backdrop_none))
         except Exception:
             pass
     except Exception:
@@ -178,7 +182,7 @@ class DesktopApi:
 
                 self._spotlight = webview.create_window(
                     title="SideKick Spotlight",
-                    url=f"{self._url}/?mode=spotlight",
+                    url=f"{self._url}/?mode=spotlight&autovoice=1",
                     width=620,
                     height=136,
                     frameless=True,
@@ -489,6 +493,7 @@ def main() -> None:
                 height=760,
                 min_size=(960, 620),
                 background_color="#070B12",
+                shadow=False,
                 js_api=api,
             )
             api.bind_windows(window, None, url=url)

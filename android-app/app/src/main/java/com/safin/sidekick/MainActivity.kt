@@ -77,6 +77,7 @@ import com.safin.sidekick.ai.LocalLlmManager
 import com.safin.sidekick.data.PairingConfig
 import com.safin.sidekick.sync.ApkUpdateInfo
 import com.safin.sidekick.sync.ApkUpdater
+import com.safin.sidekick.sync.FeedbackTone
 import com.safin.sidekick.sync.LanConnectionState
 import com.safin.sidekick.sync.SideKickNotificationListener
 import com.safin.sidekick.sync.SideKickSyncService
@@ -91,6 +92,7 @@ import com.safin.sidekick.ui.theme.LiquidWallpaper
 import com.safin.sidekick.ui.theme.SideKickTheme
 import com.safin.sidekick.ui.theme.liquidCrimsonGlass
 import com.safin.sidekick.ui.theme.liquidGlassCard
+import com.safin.sidekick.ui.theme.liquidSuccessGlass
 import com.safin.sidekick.voice.AndroidVoiceInput
 import kotlinx.coroutines.launch
 import java.io.File
@@ -179,10 +181,10 @@ private fun SideKickRoot(
         onDispose { voiceInput.destroy() }
     }
 
-    // Automatically check for OTA updates when paired, endpoint changes, or phone connects over LAN.
-    LaunchedEffect(config.host, config.port, config.token, syncState.connectionState) {
+    // Automatically check for OTA updates when paired, endpoint changes, or phone connects over LAN/VPN.
+    LaunchedEffect(config.host, config.remoteHost, config.port, config.token, syncState.connectionState) {
         if (config.isPaired) {
-            detectedUpdate = ApkUpdater.checkForUpdate(config)
+            detectedUpdate = ApkUpdater.checkForUpdate(config, app.syncClient.getActiveHost())
         }
     }
 
@@ -287,13 +289,18 @@ private fun SideKickRoot(
             }
         }
     }
+    val sendFilesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            app.syncClient.uploadFilesToPc(uris)
+        }
+    }
 
     val activeUpdate = detectedUpdate ?: syncState.availableUpdate
     val installUpdate: (ApkUpdateInfo) -> Unit = { info ->
         scope.launch {
             updateProgress = 0f
             updateStatus = "Downloading v${info.versionName}..."
-            val res = ApkUpdater.downloadAndInstall(context, config, info) { p -> updateProgress = p }
+            val res = ApkUpdater.downloadAndInstall(context, config, info, app.syncClient.getActiveHost()) { p -> updateProgress = p }
             updateProgress = null
             updateStatus = res.getOrElse { it.message ?: "Update failed" }
         }
@@ -338,8 +345,17 @@ private fun SideKickRoot(
                         onClearActivities = { app.syncClient.clearActivities() },
                         onPushClipboard = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                            if (clip.isNotBlank()) app.syncClient.pushClipboardToPc(clip)
+                            val clip = cm.primaryClip
+                            val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                            val uri = item?.uri
+                            val mime = uri?.let { runCatching { context.contentResolver.getType(it) }.getOrNull() }
+                            if (uri != null && mime?.startsWith("image/") == true) {
+                                app.syncClient.pushClipboardImageToPc(uri)
+                            } else {
+                                val text = item?.coerceToText(context)?.toString().orEmpty()
+                                if (text.isNotBlank()) app.syncClient.pushClipboardToPc(text)
+                                else app.syncClient.showFeedback("Clipboard is empty", FeedbackTone.INFO)
+                            }
                         },
                         onSendQuickNote = { title, body -> app.syncClient.sendQuickNoteToPc(title, body) },
                         onKillSwitch = {
@@ -354,16 +370,20 @@ private fun SideKickRoot(
                         syncState = syncState,
                         onPcControl = { cmd, value -> app.syncClient.sendPcControl(cmd, value) },
                         onOpenPcApp = { appName, url -> app.syncClient.openPcApp(appName, url) },
+                        onSendFiles = { sendFilesLauncher.launch(arrayOf("*/*")) },
                         onCaptureScreenshot = { app.syncClient.sendPcControl("screenshot", null) },
                         onSaveScreenshot = { path ->
                             scope.launch(Dispatchers.IO) {
                                 val res = saveScreenshotToGallery(context, path)
-                                app.syncClient.showFeedback(res.getOrElse { "Save failed: ${it.message}" })
+                                app.syncClient.showFeedback(
+                                    res.getOrElse { "Save failed: ${it.message}" },
+                                    if (res.isSuccess) FeedbackTone.SUCCESS else FeedbackTone.ERROR
+                                )
                             }
                         },
                         onShareScreenshot = { path ->
                             shareScreenshot(context, path).onFailure {
-                                app.syncClient.showFeedback("Share failed: ${it.message}")
+                                app.syncClient.showFeedback("Share failed: ${it.message}", FeedbackTone.ERROR)
                             }
                         },
                         onDeleteScreenshot = { app.syncClient.deletePcScreenshot() }
@@ -378,12 +398,7 @@ private fun SideKickRoot(
                     AppTab.WIDGETS -> WidgetsRulesScreen(
                         pinned = pinned,
                         automations = automations,
-                        onDeletePinned = { id ->
-                            scope.launch {
-                                app.db.dao().deletePinned(id)
-                                runCatching { PinnedOutputWidget().updateAll(context) }
-                            }
-                        },
+                        onDeletePinned = { id -> app.syncClient.deletePinnedItem(id) },
                         onCreateAutomation = { name, target, triggerType, triggerConfigJson, actionCmd ->
                             app.syncClient.createAutomation(name, target, triggerType, triggerConfigJson, actionCmd)
                         },
@@ -506,12 +521,16 @@ private fun SideKickRoot(
             }
 
             syncState.killFeedback?.let { feedback ->
+                val pillMod = when (syncState.feedbackTone) {
+                    FeedbackTone.ERROR -> Modifier.liquidCrimsonGlass(CircleShape)
+                    else -> Modifier.liquidSuccessGlass(CircleShape)
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
                         .padding(bottom = 86.dp, start = 20.dp, end = 20.dp)
-                        .liquidCrimsonGlass(CircleShape)
+                        .then(pillMod)
                         .padding(horizontal = 16.dp, vertical = 9.dp)
                 ) {
                     Text(

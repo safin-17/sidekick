@@ -69,13 +69,23 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
+import android.content.ContentValues
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.WebSocketListener
 import java.net.Inet4Address
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
-enum class LanConnectionState { LAN, CLOUD, OFFLINE }
+enum class LanConnectionState { LAN, REMOTE, CLOUD, OFFLINE }
+
+enum class FeedbackTone { INFO, SUCCESS, ERROR }
 
 data class PendingConfirmation(
     val eventId: String,
@@ -93,6 +103,7 @@ data class SyncUiState(
     val availableUpdate: ApkUpdateInfo? = null,
     val pendingConfirmation: PendingConfirmation? = null,
     val killFeedback: String? = null,
+    val feedbackTone: FeedbackTone = FeedbackTone.INFO,
     val latestScreenshotPath: String? = null,
     val screenshotTimestamp: Long = 0L
 )
@@ -122,7 +133,18 @@ class LanSyncClient(
 
     @Volatile
     private var ws: WebSocket? = null
+    @Volatile
+    private var activeHost: String = ""
+    @Volatile
+    private var useRemoteNext: Boolean = false
     private val socketLock = Any()
+
+    fun activeBaseUrl(): String {
+        val h = activeHost.ifBlank { currentConfig.host }
+        return "http://$h:${currentConfig.port}"
+    }
+
+    fun getActiveHost(): String = activeHost.ifBlank { currentConfig.host }
     private var currentConfig: PairingConfig = PairingConfig()
     private var reconnectJob: Job? = null
     private var telemetryJob: Job? = null
@@ -203,10 +225,13 @@ class LanSyncClient(
     }
 
     private fun openSocketLocked(config: PairingConfig) {
-        val url = "ws://${config.host}:${config.port}/ws/phone?token=${config.token}"
+        val chosenRemote = useRemoteNext && config.remoteHost.isNotBlank()
+        val targetHost = if (chosenRemote) config.remoteHost else config.host
+        activeHost = targetHost
+        val url = "ws://$targetHost:${config.port}/ws/phone?token=${config.token}"
         val request = Request.Builder().url(url).build()
         _state.value = _state.value.copy(
-            statusMessage = "Connecting...",
+            statusMessage = if (chosenRemote) "Connecting (Remote VPN)..." else "Connecting...",
             pcDeviceName = config.pcDeviceName
         )
 
@@ -215,15 +240,18 @@ class LanSyncClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (webSocket !== ws) return
                 retryDelayMs = 2000L
+                val modeState = if (chosenRemote) LanConnectionState.REMOTE else LanConnectionState.LAN
+                val label = if (chosenRemote) "Connected — Remote VPN" else "Connected — LAN ${_state.value.latencyMs ?: 14}ms"
                 _state.value = _state.value.copy(
-                    connectionState = LanConnectionState.LAN,
+                    connectionState = modeState,
                     latencyMs = _state.value.latencyMs ?: 14,
-                    statusMessage = "Connected — LAN ${_state.value.latencyMs ?: 14}ms",
+                    statusMessage = label,
                     activeTier = AndroidInferenceRouter.computeEffectiveTier(currentConfig)
                 )
                 sendTelemetry("hello")
                 sendDeviceContext()
                 sendNotificationSnapshot()
+                sendPinnedSnapshot()
                 startTelemetryLoop()
                 scope.launch { runCatching { AgentDockWidget().updateAll(context) } }
             }
@@ -242,6 +270,7 @@ class LanSyncClient(
                 if (webSocket !== ws) return
                 ws = null
                 telemetryJob?.cancel()
+                if (config.remoteHost.isNotBlank()) useRemoteNext = !useRemoteNext
                 _state.value = _state.value.copy(
                     connectionState = LanConnectionState.OFFLINE,
                     latencyMs = null,
@@ -255,10 +284,11 @@ class LanSyncClient(
                 if (webSocket !== ws) return
                 ws = null
                 telemetryJob?.cancel()
+                if (config.remoteHost.isNotBlank()) useRemoteNext = !useRemoteNext
                 _state.value = _state.value.copy(
                     connectionState = LanConnectionState.OFFLINE,
                     latencyMs = null,
-                    statusMessage = "Offline — retrying LAN"
+                    statusMessage = if (config.remoteHost.isNotBlank()) "Offline — trying LAN / Remote VPN" else "Offline — retrying LAN"
                 )
                 if (!manualDisconnect) scheduleReconnect()
                 scope.launch { runCatching { AgentDockWidget().updateAll(context) } }
@@ -398,6 +428,10 @@ class LanSyncClient(
         when (frame.type) {
             "hello" -> {
                 val device = payload["device_name"]?.jsonPrimitive?.contentOrNull
+                val remoteIp = payload["remote_host"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (remoteIp.isNotBlank() && remoteIp != currentConfig.remoteHost) {
+                    scope.launch { prefs.saveRemoteHost(remoteIp) }
+                }
                 val latestApk = payload["latest_apk"]?.let {
                     runCatching { ApkUpdateInfo.fromJsonObject(it.jsonObject) }.getOrNull()
                 }
@@ -585,7 +619,78 @@ class LanSyncClient(
                 }
             }
 
+            "clipboard_image_push" -> {
+                val clipId = payload["id"]?.jsonPrimitive?.contentOrNull ?: UUID.randomUUID().toString()
+                val dlPath = payload["download_path"]?.jsonPrimitive?.contentOrNull ?: return
+                scope.launch {
+                    showFeedback("Receiving image from PC...", FeedbackTone.INFO, 3000L)
+                    val ok = runCatching {
+                        val req = Request.Builder()
+                            .url("${activeBaseUrl()}$dlPath")
+                            .addHeader("Authorization", "Bearer ${currentConfig.token}")
+                            .get()
+                            .build()
+                        okHttp.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                            val bytes = resp.body?.bytes() ?: error("Empty image")
+                            val dir = File(context.cacheDir, "screenshots").apply { mkdirs() }
+                            val file = File(dir, "clip_${clipId.take(8)}.png")
+                            file.writeBytes(bytes)
+                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                            launch(Dispatchers.Main) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newUri(context.contentResolver, "SideKick Image", uri))
+                            }
+                        }
+                    }.isSuccess
+                    if (ok) showFeedback("Image copied to clipboard ✓", FeedbackTone.SUCCESS)
+                    else showFeedback("Failed to receive clipboard image", FeedbackTone.ERROR)
+                }
+            }
+
+            "file_incoming" -> {
+                val filename = payload["filename"]?.jsonPrimitive?.contentOrNull ?: "file.bin"
+                val mime = payload["mime_type"]?.jsonPrimitive?.contentOrNull ?: "application/octet-stream"
+                val dlPath = payload["download_path"]?.jsonPrimitive?.contentOrNull ?: return
+                scope.launch {
+                    showFeedback("Downloading $filename...", FeedbackTone.INFO, 5000L)
+                    val res = downloadIncomingFile(filename, mime, dlPath)
+                    if (res.isSuccess) showFeedback("Saved $filename to Downloads/SideKick ✓", FeedbackTone.SUCCESS, 3000L)
+                    else showFeedback("Download failed: $filename", FeedbackTone.ERROR)
+                }
+            }
+
+            "pinned_sync" -> {
+                val arr = payload["items"]?.jsonArray ?: return
+                scope.launch {
+                    for (el in arr) {
+                        runCatching {
+                            val o = el.jsonObject
+                            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
+                            val title = o["title"]?.jsonPrimitive?.contentOrNull ?: "Pinned"
+                            val body = o["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            val isUrl = o["is_url"]?.jsonPrimitive?.booleanOrNull ?: false
+                            val src = o["source_device"]?.jsonPrimitive?.contentOrNull ?: "pc"
+                            val ts = o["ts"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()
+                            dao.upsertPinned(PinnedItemEntity(id, title, body, isUrl, src, ts))
+                        }
+                    }
+                    runCatching { PinnedOutputWidget().updateAll(context) }
+                }
+            }
+
+            "pinned_delete" -> {
+                val id = payload["id"]?.jsonPrimitive?.contentOrNull ?: return
+                scope.launch {
+                    dao.deletePinned(id)
+                    runCatching { PinnedOutputWidget().updateAll(context) }
+                }
+            }
+
             "ai_config_sync" -> {
+                payload["remote_host"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { rIp ->
+                    if (rIp != currentConfig.remoteHost) scope.launch { prefs.saveRemoteHost(rIp) }
+                }
                 payload["active_tier"]?.jsonPrimitive?.contentOrNull?.let {
                     _state.value = _state.value.copy(activeTier = AiTier.fromRaw(it))
                 }
@@ -667,6 +772,15 @@ class LanSyncClient(
             },
             onManageAutomation = { op, ref ->
                 manageAutomationByVoice(op, ref)
+            },
+            onPinnedCreated = { item ->
+                sendEnvelope("quick_note", buildJsonObject {
+                    put("id", item.id)
+                    put("title", item.title)
+                    put("body", item.body)
+                    put("is_url", item.isUrl)
+                    put("source_device", "phone")
+                })
             }
         )
         if (relockAfter && !outcome.deferredForUnlock) {
@@ -676,8 +790,8 @@ class LanSyncClient(
         return outcome to relockAfter
     }
 
-    fun showFeedback(message: String, durationMs: Long = 2200L) {
-        _state.value = _state.value.copy(killFeedback = message)
+    fun showFeedback(message: String, tone: FeedbackTone = FeedbackTone.SUCCESS, durationMs: Long = 2200L) {
+        _state.value = _state.value.copy(killFeedback = message, feedbackTone = tone)
         scope.launch {
             delay(durationMs)
             if (_state.value.killFeedback == message) {
@@ -685,6 +799,139 @@ class LanSyncClient(
             }
         }
     }
+
+    private fun sendPinnedSnapshot() {
+        scope.launch {
+            val items = runCatching { dao.listPinnedOnce() }.getOrDefault(emptyList())
+            if (items.isEmpty()) return@launch
+            val arr = kotlinx.serialization.json.buildJsonArray {
+                items.forEach { p ->
+                    add(buildJsonObject {
+                        put("id", p.id)
+                        put("title", p.title)
+                        put("body", p.body)
+                        put("is_url", p.isUrl)
+                        put("source_device", p.sourceDevice)
+                        put("ts", p.ts)
+                    })
+                }
+            }
+            sendEnvelope("pinned_sync", buildJsonObject { put("items", arr) })
+        }
+    }
+
+    fun deletePinnedItem(id: String) {
+        scope.launch {
+            dao.deletePinned(id)
+            runCatching { PinnedOutputWidget().updateAll(context) }
+            sendEnvelope("pinned_delete", buildJsonObject { put("id", id) })
+            showFeedback("Pinned item removed ✓", FeedbackTone.SUCCESS)
+        }
+    }
+
+    fun pushClipboardImageToPc(uri: Uri) {
+        if (!currentConfig.isPaired) {
+            showFeedback("Pair with PC first", FeedbackTone.ERROR)
+            return
+        }
+        scope.launch {
+            showFeedback("Pushing image to PC...", FeedbackTone.INFO, 4000L)
+            val res = runCatching {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: error("Could not read image")
+                val tmp = File(File(context.cacheDir, "screenshots").apply { mkdirs() }, "upload_clip.png")
+                tmp.writeBytes(bytes)
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", "phone_image.png", tmp.asRequestBody("image/png".toMediaType()))
+                    .build()
+                val req = Request.Builder()
+                    .url("${activeBaseUrl()}/api/clipboard/from-phone-image")
+                    .addHeader("Authorization", "Bearer ${currentConfig.token}")
+                    .post(body)
+                    .build()
+                okHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                }
+                tmp.delete()
+            }
+            if (res.isSuccess) showFeedback("Image pushed to Windows clipboard ✓", FeedbackTone.SUCCESS)
+            else showFeedback("Image push failed", FeedbackTone.ERROR)
+        }
+    }
+
+    fun uploadFilesToPc(uris: List<Uri>) {
+        if (!currentConfig.isPaired) {
+            showFeedback("Pair with PC first", FeedbackTone.ERROR)
+            return
+        }
+        if (uris.isEmpty()) return
+        scope.launch {
+            for (uri in uris) {
+                val displayName = resolveDisplayName(uri) ?: "file_${System.currentTimeMillis()}.bin"
+                val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                showFeedback("Sending $displayName...", FeedbackTone.INFO, 6000L)
+                val ok = runCatching {
+                    val tmp = File(File(context.cacheDir, "transfers").apply { mkdirs() }, displayName)
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    } ?: error("Cannot read file")
+                    val body = MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("file", displayName, tmp.asRequestBody(mime.toMediaType()))
+                        .build()
+                    val req = Request.Builder()
+                        .url("${activeBaseUrl()}/api/files/upload-from-phone")
+                        .addHeader("Authorization", "Bearer ${currentConfig.token}")
+                        .post(body)
+                        .build()
+                    okHttp.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    }
+                    tmp.delete()
+                }.isSuccess
+                if (ok) showFeedback("Sent $displayName to PC ✓", FeedbackTone.SUCCESS)
+                else showFeedback("Failed to send $displayName", FeedbackTone.ERROR)
+            }
+        }
+    }
+
+    private fun downloadIncomingFile(filename: String, mime: String, dlPath: String): Result<Unit> = runCatching {
+        val req = Request.Builder()
+            .url("${activeBaseUrl()}$dlPath")
+            .addHeader("Authorization", "Bearer ${currentConfig.token}")
+            .get()
+            .build()
+        okHttp.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val stream = resp.body?.byteStream() ?: error("Empty body")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SideKick")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: error("Could not create download entry")
+                resolver.openOutputStream(uri)?.use { out -> stream.copyTo(out) } ?: error("No output stream")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } else {
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SideKick")
+                    .apply { mkdirs() }
+                File(dir, filename).outputStream().use { out -> stream.copyTo(out) }
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
 
     fun sendPcControl(command: String, value: Int? = null) {
         if (command == "screenshot") {
@@ -697,7 +944,7 @@ class LanSyncClient(
         }
         val ok = sendEnvelope("pc_control", payload)
         if (!ok) {
-            showFeedback("PC offline — reconnect first", 2000L)
+            showFeedback("PC offline — reconnect first", FeedbackTone.ERROR, 2000L)
         }
     }
 
@@ -714,10 +961,10 @@ class LanSyncClient(
             return
         }
         scope.launch {
-            showFeedback("Capturing PC screen...", 4000L)
+            showFeedback("Capturing PC screen...", FeedbackTone.INFO, 4000L)
             val result = runCatching {
                 val req = Request.Builder()
-                    .url("http://${config.host}:${config.port}/api/pc/screenshot")
+                    .url("${activeBaseUrl()}/api/pc/screenshot")
                     .get()
                     .build()
                 okHttp.newCall(req).execute().use { resp ->
@@ -1086,7 +1333,7 @@ class LanSyncClient(
                 runCatching {
                     val body = payload.toString().toRequestBody("application/json".toMediaType())
                     val req = Request.Builder()
-                        .url("http://${currentConfig.host}:${currentConfig.port}/api/kill")
+                        .url("${activeBaseUrl()}/api/kill")
                         .post(body)
                         .build()
                     okHttp.newCall(req).execute().close()
@@ -1103,7 +1350,7 @@ class LanSyncClient(
         runCatching {
             val body = SideKickJson.encodeToString(dto).toRequestBody("application/json".toMediaType())
             val req = Request.Builder()
-                .url("http://${currentConfig.host}:${currentConfig.port}/api/timeline/sync")
+                .url("${activeBaseUrl()}/api/timeline/sync")
                 .addHeader("Authorization", "Bearer ${currentConfig.token}")
                 .post(body).build()
             okHttp.newCall(req).execute().close()

@@ -11,6 +11,7 @@ from fastapi import WebSocket
 from .apk_updates import get_latest_apk_info
 from .config import ConfigManager, get_lan_ip
 from .models import AiTier, AutomationRule, ConnectionState, PinnedItem, TimelineEvent, now_ms
+from .pairing import get_remote_vpn_ip
 from .pc_control import execute_pc_control, open_pc_app_or_url
 from .store import SideKickStore
 from .win_notify import show_windows_toast
@@ -73,6 +74,7 @@ class WsHub:
         self.on_phone_kill_switch: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self.automations: Any = None
         self.active_notifications: dict[str, dict[str, Any]] = {}
+        self.app_icons: dict[str, str] = {}
         self.installed_apps: list[str] = []
         self.phone_locked: bool = False
         self.phone_telemetry: dict[str, Any] = store.get_last_device() or {
@@ -162,6 +164,7 @@ class WsHub:
             "latency_ms": self.latency_ms if phone_connected else None,
             "pc_device_name": self.config.data.get("device_name"),
             "lan_ip": get_lan_ip(),
+            "remote_host": get_remote_vpn_ip(),
             "port": int(getattr(self.config, "runtime_port", self.config.data.get("port", 18420))),
             "routing_mode": self.config.data.get("routing_mode", "AUTO"),
             "dry_run": bool(self.config.data.get("dry_run", False)),
@@ -203,6 +206,7 @@ class WsHub:
             "cloud2_endpoint": str(self.config.data.get("cloud2_endpoint") or "https://api.groq.com/openai/v1"),
             "cloud2_model": str(self.config.data.get("cloud2_model") or "llama-3.1-8b-instant"),
             "cloud2_api_key": self.config.get_secret("cloud2_api_key"),
+            "remote_host": get_remote_vpn_ip() or "",
             "active_tier": tier_info["effective_tier"],
             "tier_availability": tier_info.get("availability", {}),
         }
@@ -275,7 +279,8 @@ class WsHub:
             {
                 "device_name": self.config.data.get("device_name"),
                 "platform": "windows",
-                "version": "1.5.0",
+                "version": "1.6.0",
+                "remote_host": get_remote_vpn_ip() or "",
                 "routing_mode": self.config.data.get("routing_mode", "AUTO"),
                 "dry_run": bool(self.config.data.get("dry_run", False)),
                 "active_tier": tier_info["effective_tier"],
@@ -287,6 +292,10 @@ class WsHub:
         await self.send_to_phone(
             "automations_sync",
             {"items": [r.model_dump() for r in self.store.list_automations(limit=200)]},
+        )
+        await self.send_to_phone(
+            "pinned_sync",
+            {"items": [p.model_dump() for p in self.store.list_pinned(limit=50)]},
         )
         await self.broadcast_status()
         if self.automations is not None:
@@ -373,17 +382,20 @@ class WsHub:
 
         elif msg_type == "notification_snapshot":
             items = payload.get("items") or []
-            self.active_notifications = {}
+            merged: dict[str, dict[str, Any]] = {}
             for item in items:
                 if isinstance(item, dict) and item.get("key"):
-                    self.active_notifications[str(item["key"])] = item
+                    k = str(item["key"])
+                    merged[k] = self._merge_notification(k, item)
+            self.active_notifications = merged
             await self.broadcast_ui("notifications_sync", {"items": self.list_notifications()})
             await self.broadcast_status()
 
         elif msg_type == "notification_posted":
             key = str(payload.get("key") or "")
             if key:
-                self.active_notifications[key] = payload
+                enriched = self._merge_notification(key, payload)
+                self.active_notifications[key] = enriched
                 # Trim to 50 newest notifications.
                 if len(self.active_notifications) > 50:
                     oldest_key = min(
@@ -395,11 +407,11 @@ class WsHub:
                 await self.broadcast_status()
                 # Auto OTP / 2FA -> Windows Clipboard
                 if bool(self.config.data.get("auto_otp_clipboard", True)):
-                    otp = extract_otp_code(str(payload.get("title") or ""), str(payload.get("text") or ""))
+                    otp = extract_otp_code(str(enriched.get("title") or ""), str(enriched.get("text") or ""))
                     if otp:
                         _try_write_pc_clipboard(otp)
                         self.store.add_clipboard_item(otp, source="otp")
-                        app_label = str(payload.get("app_name") or "Phone")
+                        app_label = str(enriched.get("app_name") or "Phone")
                         show_windows_toast(f"OTP {otp} copied", "Press Ctrl+V to paste immediately.", app_label)
                         await self.broadcast_ui("toast", {"message": f"OTP {otp} copied to clipboard!"})
                         otp_ev = TimelineEvent(
@@ -412,14 +424,14 @@ class WsHub:
                         )
                         self.store.upsert_event(otp_ev)
                         await self.broadcast_ui("timeline_upsert", otp_ev.model_dump())
-                elif self._should_toast_notification(payload):
+                elif self._should_toast_notification(enriched):
                     show_windows_toast(
-                        title=str(payload.get("title") or ""),
-                        body=str(payload.get("text") or ""),
-                        app_label=str(payload.get("app_name") or ""),
+                        title=str(enriched.get("title") or ""),
+                        body=str(enriched.get("text") or ""),
+                        app_label=str(enriched.get("app_name") or ""),
                     )
                 if self.automations is not None:
-                    await self.automations.on_notification_posted(payload)
+                    await self.automations.on_notification_posted(enriched)
 
         elif msg_type == "pc_control":
             cmd = str(payload.get("command") or "")
@@ -516,7 +528,32 @@ class WsHub:
             )
             self.store.upsert_event(event)
             await self.broadcast_ui("quick_note", note.model_dump())
+            await self.broadcast_ui("pinned_sync", {"items": [p.model_dump() for p in self.store.list_pinned(limit=50)]})
             await self.broadcast_ui("timeline_upsert", event.model_dump())
+
+        elif msg_type == "pinned_sync":
+            items = payload.get("items") or []
+            for raw_item in items:
+                if isinstance(raw_item, dict) and raw_item.get("id"):
+                    try:
+                        note = PinnedItem(
+                            id=str(raw_item["id"]),
+                            title=str(raw_item.get("title") or "Pinned"),
+                            body=str(raw_item.get("body") or ""),
+                            is_url=bool(raw_item.get("is_url", False)),
+                            source_device=str(raw_item.get("source_device") or "phone"),
+                            ts=int(raw_item.get("ts") or now_ms()),
+                        )
+                        self.store.upsert_pinned(note)
+                    except Exception:
+                        pass
+            await self.broadcast_ui("pinned_sync", {"items": [p.model_dump() for p in self.store.list_pinned(limit=50)]})
+
+        elif msg_type == "pinned_delete":
+            item_id = str(payload.get("id") or "")
+            if item_id:
+                self.store.delete_pinned(item_id)
+                await self.broadcast_ui("pinned_sync", {"items": [p.model_dump() for p in self.store.list_pinned(limit=50)]})
 
         elif msg_type == "kill_switch":
             if self.on_phone_kill_switch is not None:
@@ -575,3 +612,56 @@ class WsHub:
             rule = self.store.find_automation(ref) if ref else None
             if rule is not None and self.automations is not None:
                 await self.automations.execute_rule(rule, reason="Triggered from phone")
+
+    def _merge_notification(self, key: str, incoming: dict[str, Any]) -> dict[str, Any]:
+        item = dict(incoming)
+        pkg = str(item.get("package_name") or "")
+        icon = str(item.get("app_icon") or "")
+        if pkg and icon:
+            self.app_icons[pkg] = icon
+        elif pkg and pkg in self.app_icons:
+            item["app_icon"] = self.app_icons[pkg]
+
+        existing = self.active_notifications.get(key)
+        history: list[dict[str, Any]] = []
+        if existing and isinstance(existing.get("messages"), list):
+            history.extend(m for m in existing["messages"] if isinstance(m, dict))
+
+        in_msgs = item.get("messages")
+        if isinstance(in_msgs, list) and in_msgs:
+            history.extend(m for m in in_msgs if isinstance(m, dict))
+        else:
+            txt = str(item.get("text") or "").strip()
+            if txt and not item.get("is_progress"):
+                history.append(
+                    {
+                        "sender": str(item.get("title") or item.get("app_name") or "Message"),
+                        "text": txt,
+                        "ts": int(item.get("ts") or now_ms()),
+                    }
+                )
+
+        # Deduplicate while preserving chronological order.
+        deduped: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, int]] = set()
+        for m in history:
+            sender = str(m.get("sender") or "")
+            text = str(m.get("text") or "").strip()
+            ts = int(m.get("ts") or 0)
+            if not text:
+                continue
+            sig = (sender, text, ts)
+            if sig not in seen:
+                seen.add(sig)
+                deduped.append({"sender": sender, "text": text, "ts": ts})
+        item["messages"] = deduped[-15:]
+        return item
+
+    def append_own_reply(self, key: str, message: str) -> None:
+        existing = self.active_notifications.get(key)
+        if not existing:
+            return
+        msgs = list(existing.get("messages") or [])
+        msgs.append({"sender": "You", "text": message, "ts": now_ms()})
+        existing["messages"] = msgs[-15:]
+        self.active_notifications[key] = existing

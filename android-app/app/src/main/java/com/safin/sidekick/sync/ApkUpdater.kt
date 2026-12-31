@@ -55,11 +55,12 @@ object ApkUpdater {
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    suspend fun checkForUpdate(config: PairingConfig): ApkUpdateInfo? = withContext(Dispatchers.IO) {
+    suspend fun checkForUpdate(config: PairingConfig, hostOverride: String? = null): ApkUpdateInfo? = withContext(Dispatchers.IO) {
         if (!config.isPaired) return@withContext null
+        val targetHost = hostOverride?.takeIf { it.isNotBlank() } ?: config.host
         runCatching {
             val req = Request.Builder()
-                .url("http://${config.host}:${config.port}/api/apk/latest")
+                .url("http://$targetHost:${config.port}/api/apk/latest")
                 .get()
                 .build()
             http.newCall(req).execute().use { resp ->
@@ -75,8 +76,10 @@ object ApkUpdater {
         context: Context,
         config: PairingConfig,
         info: ApkUpdateInfo,
+        hostOverride: String? = null,
         onProgress: (Float) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
+        val targetHost = hostOverride?.takeIf { it.isNotBlank() } ?: config.host
         runCatching {
             if (!context.packageManager.canRequestPackageInstalls()) {
                 withContext(Dispatchers.Main) {
@@ -91,7 +94,7 @@ object ApkUpdater {
 
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
             val apkFile = File(updatesDir, info.filename)
-            val url = "http://${config.host}:${config.port}/api/apk/download?token=${config.token}"
+            val url = "http://$targetHost:${config.port}/api/apk/download?token=${config.token}"
             val req = Request.Builder().url(url).get().build()
 
             http.newCall(req).execute().use { resp ->

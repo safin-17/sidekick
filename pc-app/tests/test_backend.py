@@ -88,6 +88,8 @@ def test_bidirectional_lan_sync_telemetry_and_utilities(client: TestClient) -> N
         assert "ollama_endpoint" in ai_sync["payload"]
         auto_sync = phone_ws.receive_json()
         assert auto_sync["type"] == "automations_sync"
+        pin_sync = phone_ws.receive_json()
+        assert pin_sync["type"] == "pinned_sync"
 
         phone_ws.send_json(
             {
@@ -380,6 +382,7 @@ def test_phone_kill_switch_cancels_pc_active_events(client: TestClient) -> None:
         phone_ws.receive_json()  # hello
         phone_ws.receive_json()  # ai_config_sync
         phone_ws.receive_json()  # automations_sync
+        phone_ws.receive_json()  # pinned_sync
         phone_ws.send_json({"type": "kill_switch", "payload": {"reason": "Phone Kill Switch", "source_device": "SM-A536E"}})
         # Round-trip HTTP call ensures handler has completed.
         items = client.get("/api/timeline").json()["items"]
@@ -503,6 +506,7 @@ def test_notification_mirror_and_quick_reply(client: TestClient) -> None:
         phone_ws.receive_json()  # hello
         phone_ws.receive_json()  # ai_config_sync
         phone_ws.receive_json()  # automations_sync
+        phone_ws.receive_json()  # pinned_sync
 
         phone_ws.send_json(
             {
@@ -730,6 +734,7 @@ def test_progress_notification_mirrored_without_toast(client: TestClient, monkey
         ws.receive_json()  # hello
         ws.receive_json()  # ai_config_sync
         ws.receive_json()  # automations_sync
+        ws.receive_json()  # pinned_sync
         ws.send_json(
             {
                 "type": "notification_posted",
@@ -758,6 +763,109 @@ def test_progress_notification_mirrored_without_toast(client: TestClient, monkey
     res = client.get("/api/notifications").json()
     items = res["items"]
     assert any(i["key"] == "prog-backup-1" and i["progress"] == 64 and i["progress_max"] == 100 for i in items)
+
+
+def test_notification_threads_icons_and_reply_history(client: TestClient) -> None:
+    token = client.get("/api/pairing/qr").json()["payload"]["token"]
+    with client.websocket_connect(f"/ws/phone?token={token}") as ws:
+        ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json()
+        ws.send_json({
+            "type": "notification_posted",
+            "payload": {
+                "key": "chat-1",
+                "package_name": "com.whatsapp",
+                "app_name": "WhatsApp",
+                "app_icon": "data:image/png;base64,AAAA",
+                "title": "Rafi",
+                "text": "First message",
+                "ts": 1700000000001,
+                "can_reply": True,
+            },
+        })
+        ws.send_json({
+            "type": "notification_posted",
+            "payload": {
+                "key": "chat-1",
+                "package_name": "com.whatsapp",
+                "app_name": "WhatsApp",
+                "title": "Rafi",
+                "text": "Second message",
+                "ts": 1700000000002,
+                "can_reply": True,
+            },
+        })
+        import time; time.sleep(0.15)
+        client.post("/api/notifications/reply", json={"key": "chat-1", "message": "On my way!", "app_name": "WhatsApp", "sender": "Rafi"})
+
+    items = client.get("/api/notifications").json()["items"]
+    chat = next(i for i in items if i["key"] == "chat-1")
+    assert chat["app_icon"] == "data:image/png;base64,AAAA"
+    texts = [m["text"] for m in chat["messages"]]
+    assert "First message" in texts
+    assert "Second message" in texts
+    assert "On my way!" in texts
+
+
+def test_file_transfer_and_image_clipboard_endpoints(client: TestClient) -> None:
+    token = client.get("/api/pairing/qr").json()["payload"]["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Upload file from phone
+    up = client.post(
+        "/api/files/upload-from-phone",
+        headers=headers,
+        files={"file": ("hello.txt", b"sidekick fast transfer", "text/plain")},
+    )
+    assert up.status_code == 200
+    tid = up.json()["item"]["id"]
+
+    listed = client.get("/api/files").json()["items"]
+    assert any(i["id"] == tid and i["filename"] == "hello.txt" for i in listed)
+
+    dl = client.get(f"/api/files/download/{tid}", headers=headers)
+    assert dl.status_code == 200
+    assert dl.content == b"sidekick fast transfer"
+
+    rm = client.delete(f"/api/files/{tid}")
+    assert rm.status_code == 200
+
+    # Upload clipboard image from phone (1x1 PNG)
+    png_bytes = bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+        "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+    )
+    img_up = client.post(
+        "/api/clipboard/from-phone-image",
+        headers=headers,
+        files={"file": ("shot.png", png_bytes, "image/png")},
+    )
+    assert img_up.status_code == 200
+    img_id = img_up.json()["item"]["id"]
+    img_dl = client.get(f"/api/clipboard/image/{img_id}")
+    assert img_dl.status_code == 200
+    assert img_dl.headers["content-type"].startswith("image/png")
+
+
+def test_bidirectional_pinned_sync(client: TestClient) -> None:
+    token = client.get("/api/pairing/qr").json()["payload"]["token"]
+    with client.websocket_connect(f"/ws/phone?token={token}") as ws:
+        ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json()
+        ws.send_json({
+            "type": "pinned_sync",
+            "payload": {
+                "items": [
+                    {"id": "pin-phone-1", "title": "Buy coffee", "body": "Espresso", "is_url": False, "source_device": "phone", "ts": 1700000001000}
+                ]
+            },
+        })
+        import time; time.sleep(0.15)
+
+    pins = client.get("/api/pinned").json()["items"]
+    assert any(p["id"] == "pin-phone-1" and p["title"] == "Buy coffee" for p in pins)
+    del_res = client.delete("/api/pinned/pin-phone-1")
+    assert del_res.status_code == 200
+    assert not any(p["id"] == "pin-phone-1" for p in client.get("/api/pinned").json()["items"])
+
 
 
 

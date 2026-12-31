@@ -28,6 +28,8 @@ hiddenimports = [
     "pyperclip",
     "jsonschema",
     "httpx",
+    "multipart",
+    "python_multipart",
 ]
 
 for pkg in ("webview", "clr_loader", "pythonnet", "sounddevice", "_sounddevice_data", "faster_whisper", "ctranslate2", "onnxruntime", "tokenizers", "huggingface_hub"):

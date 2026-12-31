@@ -1,20 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
+import os
+import re
 import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .apk_updates import get_latest_apk_info, get_latest_apk_path
 from .automations import AutomationEngine
-from .clipboard_history import ClipboardHistoryManager
+from .clipboard_history import ClipboardHistoryManager, write_image_to_windows_clipboard
 from .config import ConfigManager, get_bundle_root
 from .model_cache import get_cached_model_path, list_catalog, start_pc_cache_download
 from .models import (
@@ -42,6 +45,7 @@ from .pc_control import capture_screenshot_bytes, execute_pc_control, get_pc_bri
 from .router import InferenceRouter, run_diagnostics
 from .store import SideKickStore
 from .stt import VoiceRecorder
+from .win_notify import show_windows_toast
 from .ws_hub import WsHub
 
 FRONTEND_DIST = get_bundle_root() / "frontend" / "dist"
@@ -90,7 +94,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     automations = AutomationEngine(config=config, store=store, hub=hub, router=router)
     hub.automations = automations
     recorder = VoiceRecorder(config=config)
-    clipboard_mgr = ClipboardHistoryManager(store=store)
+    clipboard_mgr = ClipboardHistoryManager(store=store, data_dir=config.data_dir)
+    transfers_dir = config.data_dir / "transfers"
+    transfers_dir.mkdir(parents=True, exist_ok=True)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -100,7 +106,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         finally:
             await automations.stop()
 
-    app = FastAPI(title="SideKick Companion API", version="1.5.0", lifespan=lifespan)
+    app = FastAPI(title="SideKick Companion API", version="1.6.0", lifespan=lifespan)
     app.state.config = config
     app.state.store = store
     app.state.hub = hub
@@ -203,7 +209,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "service": "sidekick-pc", "version": "1.5.0"}
+        return {"ok": True, "service": "sidekick-pc", "version": "1.6.0"}
 
     @app.post("/api/desktop/show")
     async def desktop_show() -> dict[str, Any]:
@@ -532,6 +538,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             ],
         )
         store.upsert_event(event)
+        if delivered:
+            hub.append_own_reply(req.key, req.message)
+            await hub.broadcast_ui("notifications_sync", {"items": hub.list_notifications()})
         await hub.broadcast_ui("timeline_upsert", event.model_dump())
         return {"ok": True, "delivered": delivered, "event": event.model_dump()}
 
@@ -556,6 +565,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     async def voice_stop() -> dict[str, Any]:
         app.state.main_loop = asyncio.get_running_loop()
         return await asyncio.to_thread(recorder.stop_and_transcribe)
+
+    @app.post("/api/voice/cancel")
+    async def voice_cancel() -> dict[str, Any]:
+        return {"ok": recorder.cancel_recording()}
 
     @app.post("/api/secrets")
     async def update_secrets(req: SecretsUpdateRequest) -> dict[str, Any]:
@@ -582,6 +595,179 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     async def list_clipboard_history(refresh_win: bool = Query(default=True)) -> dict[str, Any]:
         items = await asyncio.to_thread(clipboard_mgr.get_items, refresh_win, 50)
         return {"items": items}
+
+    @app.get("/api/clipboard/image/{item_id}")
+    async def get_clipboard_image(item_id: str) -> FileResponse:
+        item = store.get_clipboard_item(item_id)
+        if not item or item.get("item_type") != "image" or not item.get("image_path"):
+            raise HTTPException(status_code=404, detail="Clipboard image not found")
+        p = Path(str(item["image_path"]))
+        if not p.exists() or not p.is_file():
+            raise HTTPException(status_code=404, detail="Image file missing")
+        return FileResponse(path=str(p), filename=p.name, media_type="image/png")
+
+    @app.post("/api/clipboard/push-image")
+    async def push_clipboard_image(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        item_id = str((payload or {}).get("item_id") or "").strip()
+        item = store.get_clipboard_item(item_id) if item_id else None
+        if item is None:
+            item = await asyncio.to_thread(clipboard_mgr.capture_current_image, "windows", True)
+        if item is None or item.get("item_type") != "image":
+            return {"ok": False, "delivered": False, "error": "No image or screenshot found in clipboard."}
+        delivered = await hub.send_to_phone(
+            "clipboard_image_push",
+            {
+                "id": item["id"],
+                "filename": f"sidekick_clip_{item['id'][:8]}.png",
+                "mime_type": "image/png",
+                "download_path": f"/api/clipboard/image/{item['id']}",
+            },
+        )
+        ev = TimelineEvent(
+            source="pc",
+            transcript=f"Clipboard Image → Phone: {item.get('text') or 'Image'}",
+            status="completed" if delivered else "queued",
+            ai_tier=AiTier.LOCAL_RULE.value if delivered else AiTier.QUEUED.value,
+            spoken_reply="Sent image to phone clipboard." if delivered else "Phone offline — image queued.",
+            steps_status=[{"label": "Delivered image over LAN" if delivered else "Phone offline", "state": "done" if delivered else "pending", "ts": now_ms()}],
+        )
+        store.upsert_event(ev)
+        await hub.broadcast_ui("timeline_upsert", ev.model_dump())
+        return {"ok": True, "delivered": delivered, "item": item}
+
+    @app.post("/api/clipboard/from-phone-image")
+    async def clipboard_from_phone_image(
+        file: UploadFile = File(...),
+        _token: str = Depends(require_phone_token),
+    ) -> dict[str, Any]:
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty image")
+        label = (file.filename or "Photo from phone").strip()[:120]
+        item = await asyncio.to_thread(clipboard_mgr.save_incoming_image, raw, label, "phone")
+        copied = await asyncio.to_thread(write_image_to_windows_clipboard, raw)
+        show_windows_toast("Photo copied from phone", "Press Ctrl+V to paste immediately.", "SideKick Clipboard")
+        await hub.broadcast_ui("clipboard_push", {"text": label, "source_device": "phone", "item_type": "image"})
+        ev = TimelineEvent(
+            source="phone",
+            transcript=f"Image pushed from phone: {label}",
+            status="completed",
+            ai_tier=AiTier.LOCAL_RULE.value,
+            spoken_reply="Copied photo to Windows clipboard." if copied else "Saved image from phone.",
+            steps_status=[{"label": "Ready to paste (Ctrl+V)" if copied else "Saved in clipboard history", "state": "done", "ts": now_ms()}],
+        )
+        store.upsert_event(ev)
+        await hub.broadcast_ui("timeline_upsert", ev.model_dump())
+        return {"ok": True, "copied_to_clipboard": copied, "item": item}
+
+    def _safe_filename(name: str) -> str:
+        base = Path(name or "file.bin").name
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base).strip(" .")
+        return cleaned[:160] or "file.bin"
+
+    @app.get("/api/files")
+    async def list_files() -> dict[str, Any]:
+        return {"items": store.list_file_transfers(limit=40)}
+
+    @app.post("/api/files/send-to-phone")
+    async def send_file_to_phone(file: UploadFile = File(...)) -> dict[str, Any]:
+        safe_name = _safe_filename(file.filename or "file.bin")
+        tid = str(uuid.uuid4())
+        out_path = transfers_dir / f"{tid[:8]}_{safe_name}"
+        size = 0
+        with open(out_path, "wb") as f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                size += len(chunk)
+        mime = file.content_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+        rec = store.add_file_transfer(
+            filename=safe_name,
+            size_bytes=size,
+            mime_type=mime,
+            direction="pc_to_phone",
+            file_path=str(out_path),
+            transfer_id=tid,
+        )
+        delivered = await hub.send_to_phone(
+            "file_incoming",
+            {
+                "id": tid,
+                "filename": safe_name,
+                "size_bytes": size,
+                "mime_type": mime,
+                "download_path": f"/api/files/download/{tid}",
+            },
+        )
+        await hub.broadcast_ui("files_sync", {"items": store.list_file_transfers(limit=40)})
+        return {"ok": True, "delivered": delivered, "item": {k: v for k, v in rec.items() if k != "file_path"}}
+
+    @app.get("/api/files/download/{transfer_id}")
+    async def download_file_transfer(transfer_id: str, _token: str = Depends(require_phone_token)) -> FileResponse:
+        rec = store.get_file_transfer(transfer_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Transfer not found")
+        p = Path(str(rec["file_path"]))
+        if not p.exists() or not p.is_file():
+            raise HTTPException(status_code=404, detail="File no longer available on PC")
+        return FileResponse(path=str(p), filename=str(rec["filename"]), media_type=str(rec["mime_type"]))
+
+    @app.post("/api/files/upload-from-phone")
+    async def upload_file_from_phone(
+        file: UploadFile = File(...),
+        _token: str = Depends(require_phone_token),
+    ) -> dict[str, Any]:
+        safe_name = _safe_filename(file.filename or "file.bin")
+        tid = str(uuid.uuid4())
+        out_path = transfers_dir / safe_name
+        if out_path.exists():
+            out_path = transfers_dir / f"{out_path.stem}_{tid[:6]}{out_path.suffix}"
+        size = 0
+        with open(out_path, "wb") as f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                size += len(chunk)
+        mime = file.content_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+        rec = store.add_file_transfer(
+            filename=out_path.name,
+            size_bytes=size,
+            mime_type=mime,
+            direction="phone_to_pc",
+            file_path=str(out_path),
+            transfer_id=tid,
+        )
+        show_windows_toast(f"File received: {out_path.name}", f"Saved to {transfers_dir}", "SideKick Transfer")
+        await hub.broadcast_ui("files_sync", {"items": store.list_file_transfers(limit=40)})
+        await hub.broadcast_ui("toast", {"message": f"Received {out_path.name} from phone"})
+        return {"ok": True, "item": {k: v for k, v in rec.items() if k != "file_path"}}
+
+    @app.post("/api/files/open-folder")
+    async def open_transfers_folder() -> dict[str, Any]:
+        transfers_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(transfers_dir))
+            return {"ok": True, "path": str(transfers_dir)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @app.delete("/api/files/{transfer_id}")
+    async def delete_file_transfer(transfer_id: str) -> dict[str, Any]:
+        removed = store.delete_file_transfer(transfer_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Transfer not found")
+        try:
+            p = Path(str(removed["file_path"]))
+            if p.exists():
+                p.unlink()
+        except Exception:
+            pass
+        await hub.broadcast_ui("files_sync", {"items": store.list_file_transfers(limit=40)})
+        return {"ok": True, "id": transfer_id}
 
     @app.delete("/api/clipboard/history/{item_id}")
     async def delete_clipboard_history_item(item_id: str) -> dict[str, Any]:
@@ -716,6 +902,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         deleted = store.delete_pinned(item_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Pinned item not found")
+        await hub.broadcast_ui("pinned_sync", {"items": [p.model_dump() for p in store.list_pinned(limit=50)]})
+        await hub.send_to_phone("pinned_delete", {"id": item_id})
         return {"ok": True}
 
     @app.post("/api/kill")
@@ -737,7 +925,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             {
                 "device_name": config.data.get("device_name"),
                 "platform": "windows",
-                "version": "1.5.0",
+                "version": "1.6.0",
                 "routing_mode": config.data.get("routing_mode"),
                 "dry_run": bool(config.data.get("dry_run", False)),
             },

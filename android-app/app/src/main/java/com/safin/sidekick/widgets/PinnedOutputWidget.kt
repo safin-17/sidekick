@@ -6,10 +6,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.glance.ColorFilter
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
+import androidx.glance.Image
 import androidx.glance.ImageProvider
 import androidx.glance.action.ActionParameters
+import androidx.glance.action.actionParametersOf
 import androidx.glance.action.actionStartActivity
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
@@ -28,6 +31,7 @@ import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.fillMaxWidth
 import androidx.glance.layout.height
 import androidx.glance.layout.padding
+import androidx.glance.layout.size
 import androidx.glance.layout.width
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
@@ -35,11 +39,28 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.safin.sidekick.MainActivity
 import com.safin.sidekick.R
+import com.safin.sidekick.SideKickApp
 import com.safin.sidekick.data.SideKickDatabase
+import com.safin.sidekick.voice.VoiceOverlayActivity
+
+val PINNED_ID_KEY = ActionParameters.Key<String>("pinned_id")
 
 class RefreshPinnedAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         PinnedOutputWidget().updateAll(context)
+    }
+}
+
+class CompletePinnedAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val id = parameters[PINNED_ID_KEY] ?: return
+        val app = context.applicationContext as? SideKickApp
+        if (app != null) {
+            app.syncClient.deletePinnedItem(id)
+        } else {
+            SideKickDatabase.get(context).dao().deletePinned(id)
+            PinnedOutputWidget().updateAll(context)
+        }
     }
 }
 
@@ -49,14 +70,13 @@ class PinnedOutputWidget : GlanceAppWidget() {
         val initial = runCatching { dao.listPinnedOnce() }.getOrDefault(emptyList())
 
         provideContent {
-            // Live Room Flow keeps the home-screen widget synced automatically on every insert/delete.
             val items by dao.observePinned().collectAsState(initial = initial)
 
             Column(
                 modifier = GlanceModifier
                     .fillMaxSize()
                     .background(ImageProvider(R.drawable.widget_liquid_glass_bg))
-                    .padding(14.dp)
+                    .padding(12.dp)
                     .clickable(actionStartActivity<MainActivity>())
             ) {
                 Row(
@@ -67,33 +87,30 @@ class PinnedOutputWidget : GlanceAppWidget() {
                         text = "Pinned & Reminders",
                         style = TextStyle(
                             color = ColorProvider(Color(0xFFF8FAFC)),
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
                         ),
                         modifier = GlanceModifier.defaultWeight()
                     )
-                    if (items.isNotEmpty()) {
-                        Box(
-                            modifier = GlanceModifier
-                                .background(ImageProvider(R.drawable.widget_glass_chip))
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "${items.size}",
-                                style = TextStyle(
-                                    color = ColorProvider(Color(0xFF7DD3FC)),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            )
-                        }
-                        Spacer(modifier = GlanceModifier.width(6.dp))
+                    Box(
+                        modifier = GlanceModifier
+                            .size(28.dp)
+                            .background(ImageProvider(R.drawable.widget_orb_pill))
+                            .clickable(actionStartActivity<VoiceOverlayActivity>()),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_widget_mic),
+                            contentDescription = "Add by voice",
+                            colorFilter = ColorFilter.tint(ColorProvider(Color(0xFF070B12))),
+                            modifier = GlanceModifier.size(15.dp)
+                        )
                     }
+                    Spacer(modifier = GlanceModifier.width(6.dp))
                     Box(
                         modifier = GlanceModifier
                             .background(ImageProvider(R.drawable.widget_glass_chip))
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                             .clickable(actionRunCallback<RefreshPinnedAction>()),
                         contentAlignment = Alignment.Center
                     ) {
@@ -101,14 +118,14 @@ class PinnedOutputWidget : GlanceAppWidget() {
                             text = "↻",
                             style = TextStyle(
                                 color = ColorProvider(Color(0xFFE2E8F0)),
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         )
                     }
                 }
 
-                Spacer(modifier = GlanceModifier.height(10.dp))
+                Spacer(modifier = GlanceModifier.height(8.dp))
 
                 if (items.isEmpty()) {
                     Column(
@@ -126,7 +143,7 @@ class PinnedOutputWidget : GlanceAppWidget() {
                             )
                         )
                         Text(
-                            text = "Say \"remind me...\" or push a note from PC.",
+                            text = "Tap the mic or push a note from PC.",
                             style = TextStyle(
                                 color = ColorProvider(Color(0xFF94A3B8)),
                                 fontSize = 10.sp
@@ -139,7 +156,7 @@ class PinnedOutputWidget : GlanceAppWidget() {
                             modifier = GlanceModifier
                                 .fillMaxWidth()
                                 .background(ImageProvider(R.drawable.widget_item_glass))
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
@@ -171,17 +188,27 @@ class PinnedOutputWidget : GlanceAppWidget() {
                                 }
                             }
                             Spacer(modifier = GlanceModifier.width(6.dp))
-                            Text(
-                                text = if (item.sourceDevice.equals("pc", ignoreCase = true)) "PC" else "Phone",
-                                style = TextStyle(
-                                    color = ColorProvider(Color(0xFF7DD3FC)),
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.Bold
+                            Box(
+                                modifier = GlanceModifier
+                                    .size(26.dp)
+                                    .background(ImageProvider(R.drawable.widget_glass_chip))
+                                    .clickable(
+                                        actionRunCallback<CompletePinnedAction>(
+                                            actionParametersOf(PINNED_ID_KEY to item.id)
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    provider = ImageProvider(R.drawable.ic_widget_check),
+                                    contentDescription = "Complete",
+                                    colorFilter = ColorFilter.tint(ColorProvider(Color(0xFF6EE7B7))),
+                                    modifier = GlanceModifier.size(14.dp)
                                 )
-                            )
+                            }
                         }
                         if (idx < items.take(4).lastIndex) {
-                            Spacer(modifier = GlanceModifier.height(6.dp))
+                            Spacer(modifier = GlanceModifier.height(5.dp))
                         }
                     }
                 }

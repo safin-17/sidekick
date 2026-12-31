@@ -95,7 +95,8 @@ object ActionExecutor {
         onOpenPcApp: ((String, String) -> String)? = null,
         onCreateAutomation: ((kotlinx.serialization.json.JsonObject) -> String)? = null,
         onRunAutomation: ((String) -> String)? = null,
-        onManageAutomation: (suspend (String, String) -> String)? = null
+        onManageAutomation: (suspend (String, String) -> String)? = null,
+        onPinnedCreated: ((PinnedItemEntity) -> Unit)? = null
     ): ExecutionOutcome {
         val log = mutableListOf<String>()
         var lastContactPhone: String? = null
@@ -217,16 +218,16 @@ object ActionExecutor {
                     val title = step["title"]?.jsonPrimitive?.contentOrNull ?: "Reminder"
                     val body = step["body"]?.jsonPrimitive?.contentOrNull
                         ?: step["notes"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    dao.upsertPinned(
-                        PinnedItemEntity(
-                            id = UUID.randomUUID().toString(),
-                            title = title,
-                            body = body,
-                            isUrl = body.startsWith("http://") || body.startsWith("https://"),
-                            sourceDevice = "phone",
-                            ts = System.currentTimeMillis()
-                        )
+                    val pinnedItem = PinnedItemEntity(
+                        id = UUID.randomUUID().toString(),
+                        title = title,
+                        body = body,
+                        isUrl = body.startsWith("http://") || body.startsWith("https://"),
+                        sourceDevice = "phone",
+                        ts = System.currentTimeMillis()
                     )
+                    dao.upsertPinned(pinnedItem)
+                    onPinnedCreated?.invoke(pinnedItem)
                     runCatching { PinnedOutputWidget().updateAll(context) }
                     log += "Pinned: $title"
                 }

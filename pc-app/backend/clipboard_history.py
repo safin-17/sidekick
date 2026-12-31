@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import ctypes
+import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import uuid
+from pathlib import Path
 from typing import Any
 
 from .store import SideKickStore
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 _WINRT_HISTORY_PS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
@@ -48,14 +55,62 @@ $out | ConvertTo-Json -Compress
 """
 
 
-class ClipboardHistoryManager:
-    """Tracks live Windows clipboard changes and imports Win11 Clipboard History (Win+V)."""
+def write_image_to_windows_clipboard(image_bytes: bytes) -> bool:
+    """Write image bytes as CF_DIB to the Windows clipboard so Ctrl+V pastes immediately."""
+    if sys.platform != "win32":
+        return False
+    try:
+        from PIL import Image
 
-    def __init__(self, store: SideKickStore) -> None:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            rgb = img.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, "BMP")
+            dib = buf.getvalue()[14:]  # Strip 14-byte BITMAPFILEHEADER
+
+        CF_DIB = 8
+        GMEM_MOVEABLE = 0x0002
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+
+        if not user32.OpenClipboard(None):
+            return False
+        try:
+            user32.EmptyClipboard()
+            hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
+            if not hmem:
+                return False
+            ptr = kernel32.GlobalLock(hmem)
+            if not ptr:
+                return False
+            ctypes.memmove(ptr, dib, len(dib))
+            kernel32.GlobalUnlock(hmem)
+            user32.SetClipboardData(CF_DIB, hmem)
+            return True
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
+class ClipboardHistoryManager:
+    """Tracks live Windows text + image clipboard changes and imports Win11 Clipboard History."""
+
+    def __init__(self, store: SideKickStore, data_dir: Path | None = None) -> None:
         self.store = store
+        self.images_dir = (data_dir / "clipboard_images") if data_dir else (store.db_path.parent / "clipboard_images")
+        self.images_dir.mkdir(parents=True, exist_ok=True)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_seen = ""
+        self._last_img_sha = ""
 
     def start_watcher(self) -> None:
         if os.environ.get("SIDEKICK_DATA_DIR") is not None:
@@ -77,20 +132,105 @@ class ClipboardHistoryManager:
         except Exception:
             return ""
 
+    def _prune_images(self, max_files: int = 20) -> None:
+        try:
+            files = sorted(
+                (p for p in self.images_dir.iterdir() if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old in files[max_files:]:
+                try:
+                    old.unlink()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def capture_current_image(self, source: str = "windows", force: bool = False) -> dict[str, Any] | None:
+        if sys.platform != "win32":
+            return None
+        try:
+            from PIL import Image, ImageGrab
+
+            grabbed = ImageGrab.grabclipboard()
+            img_obj = None
+            label = "Screenshot / Copied Image"
+            if isinstance(grabbed, Image.Image):
+                img_obj = grabbed
+            elif isinstance(grabbed, list) and len(grabbed) == 1:
+                p = Path(str(grabbed[0]))
+                if p.exists() and p.is_file() and p.suffix.lower() in _IMAGE_EXTS:
+                    label = p.name
+                    img_obj = Image.open(p)
+
+            if img_obj is None:
+                return None
+
+            buf = io.BytesIO()
+            img_obj.save(buf, format="PNG")
+            raw = buf.getvalue()
+            w, h = img_obj.size
+            try:
+                img_obj.close()
+            except Exception:
+                pass
+            digest = hashlib.sha256(raw).hexdigest()
+            if not force and digest == self._last_img_sha:
+                return None
+            self._last_img_sha = digest
+            item_id = str(uuid.uuid4())
+            out_path = self.images_dir / f"{item_id}.png"
+            out_path.write_bytes(raw)
+            self._prune_images(20)
+            return self.store.add_clipboard_image(
+                image_path=str(out_path),
+                label=f"{label} ({w}×{h})",
+                source=source,
+                item_id=item_id,
+            )
+        except Exception:
+            return None
+
+    def save_incoming_image(self, image_bytes: bytes, label: str = "Photo from phone", source: str = "phone") -> dict[str, Any]:
+        item_id = str(uuid.uuid4())
+        out_path = self.images_dir / f"{item_id}.png"
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                rgb = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+                rgb.save(out_path, format="PNG")
+                w, h = rgb.size
+            full_label = f"{label} ({w}×{h})"
+        except Exception:
+            out_path.write_bytes(image_bytes)
+            full_label = label
+        self._last_img_sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
+        self._prune_images(20)
+        return self.store.add_clipboard_image(
+            image_path=str(out_path),
+            label=full_label,
+            source=source,
+            item_id=item_id,
+        )
+
     def _watch_loop(self) -> None:
-        # Seed with current clipboard on startup.
         current = self._read_current_clipboard()
         if current.strip():
             self._last_seen = current
             self.store.add_clipboard_item(current, source="windows")
+        self.capture_current_image(source="windows")
 
         while not self._stop.is_set():
-            time.sleep(1.0)
+            time.sleep(1.2)
             try:
                 val = self._read_current_clipboard()
                 if val.strip() and val != self._last_seen:
                     self._last_seen = val
                     self.store.add_clipboard_item(val, source="windows")
+                else:
+                    self.capture_current_image(source="windows")
             except Exception:
                 pass
 
@@ -101,6 +241,7 @@ class ClipboardHistoryManager:
         if current.strip():
             self._last_seen = current
             self.store.add_clipboard_item(current, source="windows")
+        self.capture_current_image(source="windows")
 
     def sync_windows_history(self) -> int:
         if sys.platform != "win32" or os.environ.get("SIDEKICK_DATA_DIR") is not None:
@@ -125,7 +266,6 @@ class ClipboardHistoryManager:
             if not isinstance(parsed, list):
                 return 0
             added = 0
-            # Insert oldest first so newest ends up with latest timestamp ordering.
             for entry in reversed(parsed):
                 if not isinstance(entry, dict):
                     continue

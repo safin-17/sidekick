@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Bell, Send, X, MessageSquare, Activity } from 'lucide-react';
+import { Bell, Send, X, MessageSquare, Activity, Check } from 'lucide-react';
 import type { PhoneNotification } from '../types';
 
 interface NotificationsPanelProps {
@@ -18,6 +18,24 @@ function isLiveProgressTask(n: PhoneNotification): boolean {
   return Boolean(n.is_progress || (n.progress_max ?? 0) > 0 || n.indeterminate);
 }
 
+function AppIcon({ src, name }: { src?: string; name: string }) {
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt={name}
+        className="w-7 h-7 rounded-lg object-cover shrink-0 bg-black/40 border border-white/15"
+      />
+    );
+  }
+  const initial = (name || '?').trim().charAt(0).toUpperCase();
+  return (
+    <div className="w-7 h-7 rounded-lg bg-dark-primary/20 border border-dark-primary/40 text-dark-primary font-semibold text-xs flex items-center justify-center shrink-0">
+      {initial}
+    </div>
+  );
+}
+
 export function NotificationsPanel({
   notifications,
   phoneConnected,
@@ -27,6 +45,7 @@ export function NotificationsPanel({
 }: NotificationsPanelProps) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sendingKey, setSendingKey] = useState<string | null>(null);
+  const [sentKeys, setSentKeys] = useState<Record<string, boolean>>({});
 
   const liveTasks = notifications.filter(isLiveProgressTask);
   const alerts = notifications.filter((n) => !isLiveProgressTask(n));
@@ -40,6 +59,14 @@ export function NotificationsPanel({
       const ok = await onReply(n.key, text, n.app_name, n.title);
       if (ok) {
         setDrafts((prev) => ({ ...prev, [n.key]: '' }));
+        setSentKeys((prev) => ({ ...prev, [n.key]: true }));
+        window.setTimeout(() => {
+          setSentKeys((prev) => {
+            const next = { ...prev };
+            delete next[n.key];
+            return next;
+          });
+        }, 1600);
       }
     } finally {
       setSendingKey(null);
@@ -52,7 +79,7 @@ export function NotificationsPanel({
         <div>
           <h1 className="font-display text-2xl font-semibold">Live Phone Notifications &amp; Tasks</h1>
           <p className="text-sm text-dark-on-surface-variant">
-            Monitor ongoing backups, downloads, and updates in real time — plus instant inline replies even while locked.
+            Real-time progress bars for backups, downloads, and updates — plus full message threads with inline reply.
           </p>
         </div>
         <div className="flex items-center gap-2 font-mono text-[11px]">
@@ -92,27 +119,30 @@ export function NotificationsPanel({
                 className="liquid-glass-elevated rounded-xl p-4 border border-dark-primary/35 flex flex-col gap-2.5"
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex flex-col gap-0.5 flex-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="px-2 py-0.5 rounded-full bg-dark-primary/20 border border-dark-primary/45 font-mono text-[10px] text-dark-primary">
-                        {n.app_name || n.package_name}
-                      </span>
-                      <span className="text-sm font-semibold text-dark-on-surface truncate">
-                        {n.title || 'Running task'}
-                      </span>
-                      <span className="font-mono text-[10px] text-tier-phone-local tabular-nums">
-                        {pct !== null ? `${pct}%` : 'Running'}
-                      </span>
-                      <span className="font-mono text-[10px] text-dark-on-surface-variant tabular-nums">
-                        {formatTime(n.ts)}
-                      </span>
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <AppIcon src={n.app_icon} name={n.app_name || n.package_name} />
+                    <div className="min-w-0 flex flex-col gap-0.5 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2 py-0.5 rounded-full bg-dark-primary/20 border border-dark-primary/45 font-mono text-[10px] text-dark-primary">
+                          {n.app_name || n.package_name}
+                        </span>
+                        <span className="text-sm font-semibold text-dark-on-surface truncate">
+                          {n.title || 'Running task'}
+                        </span>
+                        <span className="font-mono text-[10px] text-tier-phone-local tabular-nums">
+                          {pct !== null ? `${pct}%` : 'Running'}
+                        </span>
+                        <span className="font-mono text-[10px] text-dark-on-surface-variant tabular-nums">
+                          {formatTime(n.ts)}
+                        </span>
+                      </div>
+                      {(n.sub_text || n.text) && (
+                        <p className="text-xs text-dark-on-surface-variant whitespace-pre-wrap break-words pt-0.5">
+                          {n.text || n.sub_text}
+                          {n.text && n.sub_text ? ` · ${n.sub_text}` : ''}
+                        </p>
+                      )}
                     </div>
-                    {(n.sub_text || n.text) && (
-                      <p className="text-xs text-dark-on-surface-variant whitespace-pre-wrap break-words pt-0.5">
-                        {n.text || n.sub_text}
-                        {n.text && n.sub_text ? ` · ${n.sub_text}` : ''}
-                      </p>
-                    )}
                   </div>
                   <button
                     type="button"
@@ -161,26 +191,61 @@ export function NotificationsPanel({
               {alerts.map((n) => {
                 const draft = drafts[n.key] ?? '';
                 const busy = sendingKey === n.key;
+                const sent = Boolean(sentKeys[n.key]);
+                const thread = Array.isArray(n.messages) && n.messages.length > 0 ? n.messages : null;
                 return (
                   <article key={n.key} className="liquid-glass rounded-xl p-4 flex flex-col gap-2.5">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 flex flex-col gap-0.5">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="px-2 py-0.5 rounded-full bg-dark-primary/15 border border-dark-primary/40 font-mono text-[10px] text-dark-primary">
-                            {n.app_name || n.package_name}
-                          </span>
-                          <span className="text-sm font-semibold text-dark-on-surface truncate">
-                            {n.title || 'Notification'}
-                          </span>
-                          <span className="font-mono text-[10px] text-dark-on-surface-variant tabular-nums">
-                            {formatTime(n.ts)}
-                          </span>
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        <AppIcon src={n.app_icon} name={n.app_name || n.package_name} />
+                        <div className="min-w-0 flex flex-col gap-1 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-2 py-0.5 rounded-full bg-dark-primary/15 border border-dark-primary/40 font-mono text-[10px] text-dark-primary">
+                              {n.app_name || n.package_name}
+                            </span>
+                            <span className="text-sm font-semibold text-dark-on-surface truncate">
+                              {n.title || 'Notification'}
+                            </span>
+                            {thread && thread.length > 1 && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-white/10 font-mono text-[9px] text-dark-on-surface-variant">
+                                {thread.length} msgs
+                              </span>
+                            )}
+                            <span className="font-mono text-[10px] text-dark-on-surface-variant tabular-nums">
+                              {formatTime(n.ts)}
+                            </span>
+                          </div>
+
+                          {thread ? (
+                            <div className="flex flex-col gap-1.5 pt-1">
+                              {thread.map((m, idx) => {
+                                const isSelf = m.sender === 'You';
+                                return (
+                                  <div
+                                    key={`${m.ts}-${idx}`}
+                                    className={`rounded-lg px-2.5 py-1.5 text-xs border max-w-[92%] ${
+                                      isSelf
+                                        ? 'self-end bg-dark-primary/20 border-dark-primary/40 text-dark-on-surface'
+                                        : 'self-start bg-black/35 border-white/10 text-dark-on-surface-variant'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2 justify-between text-[9px] font-mono opacity-75 mb-0.5">
+                                      <span>{m.sender || n.title}</span>
+                                      <span className="tabular-nums">{formatTime(m.ts)}</span>
+                                    </div>
+                                    <p className="whitespace-pre-wrap break-words text-dark-on-surface">{m.text}</p>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            n.text && (
+                              <p className="text-xs text-dark-on-surface-variant whitespace-pre-wrap break-words pt-0.5">
+                                {n.text}
+                              </p>
+                            )
+                          )}
                         </div>
-                        {n.text && (
-                          <p className="text-xs text-dark-on-surface-variant whitespace-pre-wrap break-words pt-0.5">
-                            {n.text}
-                          </p>
-                        )}
                       </div>
                       <button
                         type="button"
@@ -193,7 +258,7 @@ export function NotificationsPanel({
                     </div>
 
                     {n.can_reply && (
-                      <form onSubmit={(e) => handleSend(n, e)} className="flex items-center gap-2 pt-1">
+                      <form onSubmit={(e) => handleSend(n, e)} className="flex items-center gap-2 pt-1 pl-9">
                         <MessageSquare className="w-3.5 h-3.5 text-dark-primary shrink-0" />
                         <input
                           type="text"
@@ -205,10 +270,14 @@ export function NotificationsPanel({
                         <button
                           type="submit"
                           disabled={busy || !draft.trim()}
-                          className="liquid-orb inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full text-dark-on-primary text-[11px] font-semibold disabled:opacity-55 shrink-0"
+                          className={`inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full text-[11px] font-semibold disabled:opacity-55 shrink-0 ${
+                            sent
+                              ? 'bg-status-lan/25 border border-status-lan/55 text-status-lan btn-confirmed'
+                              : 'liquid-orb text-dark-on-primary'
+                          }`}
                         >
-                          <Send className="w-3 h-3" />
-                          {busy ? 'Sending...' : 'Reply'}
+                          {sent ? <Check className="w-3 h-3" /> : <Send className="w-3 h-3" />}
+                          {sent ? 'Sent ✓' : busy ? 'Sending...' : 'Reply'}
                         </button>
                       </form>
                     )}

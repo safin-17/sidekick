@@ -59,6 +59,7 @@ export interface SideKickStatus {
   latency_ms: number | null;
   pc_device_name: string;
   lan_ip: string;
+  remote_host?: string | null;
   port: number;
   routing_mode: RoutingMode;
   dry_run: boolean;
@@ -91,6 +92,17 @@ export interface ClipboardItem {
   text: string;
   source: string;
   ts: number;
+  item_type?: 'text' | 'image';
+  image_url?: string | null;
+}
+
+export interface FileTransferItem {
+  id: string;
+  filename: string;
+  size_bytes: number;
+  mime_type: string;
+  direction: 'pc_to_phone' | 'phone_to_pc';
+  ts: number;
 }
 
 export interface DiagnosticCheck {
@@ -112,10 +124,17 @@ export interface QrPairingData {
   qr_data_uri: string;
 }
 
+export interface NotificationMessage {
+  sender: string;
+  text: string;
+  ts: number;
+}
+
 export interface PhoneNotification {
   key: string;
   package_name: string;
   app_name: string;
+  app_icon?: string;
   title: string;
   text: string;
   ts: number;
@@ -126,6 +145,7 @@ export interface PhoneNotification {
   progress_max?: number;
   indeterminate?: boolean;
   sub_text?: string;
+  messages?: NotificationMessage[];
 }
 
 export type AutomationTarget = 'pc' | 'phone' | 'both';

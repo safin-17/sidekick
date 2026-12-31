@@ -5,19 +5,33 @@ import android.app.PendingIntent
 import android.app.RemoteInput
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
 import android.os.Bundle
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Base64
+import androidx.core.app.NotificationCompat
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
+
+@Serializable
+data class MirroredMessage(
+    val sender: String,
+    val text: String,
+    val ts: Long
+)
 
 @Serializable
 data class MirroredNotification(
     val key: String,
     @SerialName("package_name") val packageName: String,
     @SerialName("app_name") val appName: String,
+    @SerialName("app_icon") val appIcon: String = "",
     val title: String,
     val text: String,
     val ts: Long,
@@ -27,7 +41,8 @@ data class MirroredNotification(
     val progress: Int = 0,
     @SerialName("progress_max") val progressMax: Int = 0,
     val indeterminate: Boolean = false,
-    @SerialName("sub_text") val subText: String = ""
+    @SerialName("sub_text") val subText: String = "",
+    val messages: List<MirroredMessage> = emptyList()
 )
 
 data class CachedNotification(
@@ -129,6 +144,78 @@ class SideKickNotificationListener : NotificationListenerService() {
         runCatching { cancelNotification(key) }
     }
 
+    private fun getAppIconBase64(pkg: String): String {
+        iconCache[pkg]?.let { return it }
+        val encoded = runCatching {
+            val drawable = packageManager.getApplicationIcon(pkg)
+            val size = 48
+            val bmp = if (drawable is BitmapDrawable && drawable.bitmap != null) {
+                Bitmap.createScaledBitmap(drawable.bitmap, size, size, true)
+            } else {
+                val created = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(created)
+                drawable.setBounds(0, 0, size, size)
+                drawable.draw(canvas)
+                created
+            }
+            val bos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 85, bos)
+            "data:image/png;base64," + Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+        }.getOrDefault("")
+        if (encoded.isNotEmpty()) iconCache[pkg] = encoded
+        return encoded
+    }
+
+    private fun extractMessages(
+        sbn: StatusBarNotification,
+        notif: Notification,
+        title: String,
+        text: String,
+        ts: Long,
+        isProgress: Boolean
+    ): List<MirroredMessage> {
+        if (isProgress) return emptyList()
+        val combined = mutableListOf<MirroredMessage>()
+
+        // Preserve previously seen messages for the same notification key
+        cache[sbn.key]?.info?.messages?.let { combined.addAll(it) }
+
+        val style = runCatching {
+            NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notif)
+        }.getOrNull()
+        if (style != null && style.messages.isNotEmpty()) {
+            style.messages.forEach { msg ->
+                val body = msg.text?.toString()?.trim().orEmpty()
+                if (body.isNotEmpty()) {
+                    val sender = msg.person?.name?.toString()?.trim().orEmpty().ifBlank { title }
+                    val msgTs = msg.timestamp.takeIf { it > 0 } ?: ts
+                    combined.add(MirroredMessage(sender = sender, text = body.take(400), ts = msgTs))
+                }
+            }
+        } else {
+            val lines = notif.extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            if (lines != null && lines.isNotEmpty()) {
+                lines.forEach { line ->
+                    val body = line?.toString()?.trim().orEmpty()
+                    if (body.isNotEmpty()) {
+                        combined.add(MirroredMessage(sender = title, text = body.take(400), ts = ts))
+                    }
+                }
+            } else if (text.isNotBlank()) {
+                combined.add(MirroredMessage(sender = title, text = text.take(400), ts = ts))
+            }
+        }
+
+        // Deduplicate chronologically keeping last 12
+        val seen = HashSet<String>()
+        val deduped = mutableListOf<MirroredMessage>()
+        for (m in combined) {
+            val sig = "${m.sender}|${m.text}|${m.ts}"
+            if (seen.add(sig)) deduped.add(m)
+        }
+        return deduped.takeLast(12)
+    }
+
     private fun toCached(sbn: StatusBarNotification): CachedNotification? {
         val pkg = sbn.packageName.orEmpty()
         if (pkg.isBlank() || pkg == packageName) return null
@@ -169,7 +256,6 @@ class SideKickNotificationListener : NotificationListenerService() {
                 (isOngoing && PROGRESS_KEYWORDS.any { combinedLower.contains(it) })
             )
 
-        // Skip noisy ongoing system notifications unless they are replyable or real progress tasks.
         if (isOngoing && !canReply && !looksLikeProgressTask) return null
 
         val appLabel = runCatching {
@@ -177,21 +263,26 @@ class SideKickNotificationListener : NotificationListenerService() {
             packageManager.getApplicationLabel(ai).toString()
         }.getOrDefault(pkg.substringAfterLast('.'))
 
+        val postTs = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
+        val messages = extractMessages(sbn, notif, title, text, postTs, looksLikeProgressTask)
+
         return CachedNotification(
             info = MirroredNotification(
                 key = sbn.key,
                 packageName = pkg,
                 appName = appLabel,
+                appIcon = getAppIconBase64(pkg),
                 title = title,
                 text = text.take(400),
-                ts = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                ts = postTs,
                 canReply = canReply,
                 isOngoing = isOngoing,
                 isProgress = looksLikeProgressTask,
                 progress = progress.coerceAtLeast(0),
                 progressMax = progressMax.coerceAtLeast(0),
                 indeterminate = indeterminate,
-                subText = subText.take(160)
+                subText = subText.take(160),
+                messages = messages
             ),
             replyIntent = replyIntent,
             remoteInput = remoteInput
@@ -204,6 +295,7 @@ class SideKickNotificationListener : NotificationListenerService() {
             private set
 
         private val cache = ConcurrentHashMap<String, CachedNotification>()
+        private val iconCache = ConcurrentHashMap<String, String>()
         private val progressThrottle = ConcurrentHashMap<String, ProgressThrottleState>()
 
         private val PROGRESS_KEYWORDS = listOf(

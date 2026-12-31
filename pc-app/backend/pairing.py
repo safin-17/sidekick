@@ -10,10 +10,33 @@ from .config import ConfigManager, get_lan_ip
 from .models import PairingPayload
 
 
+def get_remote_vpn_ip() -> str | None:
+    """Detect active Tailscale / NetBird CGNAT IPv4 (100.64.0.0/10) for away-from-home access."""
+    try:
+        candidates: list[str] = []
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in candidates:
+                candidates.append(ip)
+        for ip in candidates:
+            parts = ip.split(".")
+            if len(parts) == 4 and parts[0] == "100":
+                try:
+                    second = int(parts[1])
+                    if 64 <= second <= 127:
+                        return ip
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
 def build_pairing_payload(config: ConfigManager) -> PairingPayload:
     return PairingPayload(
         v=1,
         host=get_lan_ip(),
+        remote_host=get_remote_vpn_ip(),
         port=int(getattr(config, "runtime_port", config.data.get("port", 18420))),
         token=config.get_pairing_token(),
         device=str(config.data.get("device_name", socket.gethostname())),

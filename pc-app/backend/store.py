@@ -61,6 +61,18 @@ class SideKickStore:
                         id TEXT PRIMARY KEY,
                         text TEXT NOT NULL,
                         source TEXT NOT NULL DEFAULT 'windows',
+                        ts INTEGER NOT NULL,
+                        item_type TEXT NOT NULL DEFAULT 'text',
+                        image_path TEXT
+                    );
+
+                    CREATE TABLE IF NOT EXISTS file_transfers (
+                        id TEXT PRIMARY KEY,
+                        filename TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL DEFAULT 0,
+                        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                        direction TEXT NOT NULL DEFAULT 'pc_to_phone',
+                        file_path TEXT NOT NULL,
                         ts INTEGER NOT NULL
                     );
 
@@ -80,6 +92,11 @@ class SideKickStore:
                     );
                     """
                 )
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(clipboard_history)").fetchall()}
+                if "item_type" not in cols:
+                    conn.execute("ALTER TABLE clipboard_history ADD COLUMN item_type TEXT NOT NULL DEFAULT 'text'")
+                if "image_path" not in cols:
+                    conn.execute("ALTER TABLE clipboard_history ADD COLUMN image_path TEXT")
                 conn.commit()
             finally:
                 conn.close()
@@ -212,6 +229,11 @@ class SideKickStore:
                     WHERE status IN ('pending', 'awaiting_confirmation', 'running')
                     """
                 )
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(clipboard_history)").fetchall()}
+                if "item_type" not in cols:
+                    conn.execute("ALTER TABLE clipboard_history ADD COLUMN item_type TEXT NOT NULL DEFAULT 'text'")
+                if "image_path" not in cols:
+                    conn.execute("ALTER TABLE clipboard_history ADD COLUMN image_path TEXT")
                 conn.commit()
                 return cur.rowcount
             finally:
@@ -351,30 +373,98 @@ class SideKickStore:
                     )
                     """
                 )
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(clipboard_history)").fetchall()}
+                if "item_type" not in cols:
+                    conn.execute("ALTER TABLE clipboard_history ADD COLUMN item_type TEXT NOT NULL DEFAULT 'text'")
+                if "image_path" not in cols:
+                    conn.execute("ALTER TABLE clipboard_history ADD COLUMN image_path TEXT")
                 conn.commit()
             finally:
                 conn.close()
         return {"id": item_id, "text": cleaned, "source": source, "ts": timestamp}
+
+    def add_clipboard_image(
+        self,
+        image_path: str,
+        label: str = "Image / Screenshot",
+        source: str = "windows",
+        ts: int | None = None,
+        item_id: str | None = None,
+    ) -> dict[str, Any]:
+        import uuid
+
+        timestamp = ts if ts is not None else now_ms()
+        rid = item_id or str(uuid.uuid4())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO clipboard_history (id, text, source, ts, item_type, image_path)
+                    VALUES (?, ?, ?, ?, 'image', ?)
+                    """,
+                    (rid, label, source, timestamp, image_path),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "id": rid,
+            "text": label,
+            "source": source,
+            "ts": timestamp,
+            "item_type": "image",
+            "image_path": image_path,
+            "image_url": f"/api/clipboard/image/{rid}",
+        }
+
+    def get_clipboard_item(self, item_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT id, text, source, ts, item_type, image_path FROM clipboard_history WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        if not row:
+            return None
+        itype = row["item_type"] or "text"
+        return {
+            "id": row["id"],
+            "text": row["text"],
+            "source": row["source"],
+            "ts": row["ts"],
+            "item_type": itype,
+            "image_path": row["image_path"],
+            "image_url": f"/api/clipboard/image/{row['id']}" if itype == "image" else None,
+        }
 
     def list_clipboard_items(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    "SELECT id, text, source, ts FROM clipboard_history ORDER BY ts DESC LIMIT ?",
+                    "SELECT id, text, source, ts, item_type, image_path FROM clipboard_history ORDER BY ts DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
             finally:
                 conn.close()
-        return [
-            {
-                "id": row["id"],
-                "text": row["text"],
-                "source": row["source"],
-                "ts": row["ts"],
-            }
-            for row in rows
-        ]
+        out = []
+        for row in rows:
+            itype = row["item_type"] or "text"
+            out.append(
+                {
+                    "id": row["id"],
+                    "text": row["text"],
+                    "source": row["source"],
+                    "ts": row["ts"],
+                    "item_type": itype,
+                    "image_url": f"/api/clipboard/image/{row['id']}" if itype == "image" else None,
+                }
+            )
+        return out
 
     def delete_clipboard_item(self, item_id: str) -> bool:
         with self._lock:
@@ -385,6 +475,100 @@ class SideKickStore:
                 return cur.rowcount > 0
             finally:
                 conn.close()
+
+    def add_file_transfer(
+        self,
+        filename: str,
+        size_bytes: int,
+        mime_type: str,
+        direction: str,
+        file_path: str,
+        transfer_id: str | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        import uuid
+
+        tid = transfer_id or str(uuid.uuid4())
+        timestamp = ts if ts is not None else now_ms()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO file_transfers (id, filename, size_bytes, mime_type, direction, file_path, ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (tid, filename, size_bytes, mime_type, direction, file_path, timestamp),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "id": tid,
+            "filename": filename,
+            "size_bytes": size_bytes,
+            "mime_type": mime_type,
+            "direction": direction,
+            "file_path": file_path,
+            "ts": timestamp,
+        }
+
+    def list_file_transfers(self, limit: int = 40) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT id, filename, size_bytes, mime_type, direction, file_path, ts FROM file_transfers ORDER BY ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [
+            {
+                "id": r["id"],
+                "filename": r["filename"],
+                "size_bytes": int(r["size_bytes"] or 0),
+                "mime_type": r["mime_type"],
+                "direction": r["direction"],
+                "ts": int(r["ts"]),
+            }
+            for r in rows
+        ]
+
+    def get_file_transfer(self, transfer_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                r = conn.execute(
+                    "SELECT id, filename, size_bytes, mime_type, direction, file_path, ts FROM file_transfers WHERE id = ?",
+                    (transfer_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        if not r:
+            return None
+        return {
+            "id": r["id"],
+            "filename": r["filename"],
+            "size_bytes": int(r["size_bytes"] or 0),
+            "mime_type": r["mime_type"],
+            "direction": r["direction"],
+            "file_path": r["file_path"],
+            "ts": int(r["ts"]),
+        }
+
+    def delete_file_transfer(self, transfer_id: str) -> dict[str, Any] | None:
+        existing = self.get_file_transfer(transfer_id)
+        if not existing:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM file_transfers WHERE id = ?", (transfer_id,))
+                conn.commit()
+            finally:
+                conn.close()
+        return existing
 
     def _row_to_automation(self, row: sqlite3.Row) -> AutomationRule:
         return AutomationRule(

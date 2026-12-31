@@ -5,6 +5,9 @@ interface SidebarNavProps {
   activeTab: NavTab;
   killing?: boolean;
   notificationCount?: number;
+  phoneConnected?: boolean;
+  latencyMs?: number | null;
+  remoteHost?: string | null;
   onSelectTab: (tab: NavTab) => void;
   onKillSwitch: () => void;
 }
@@ -21,6 +24,9 @@ export function SidebarNav({
   activeTab,
   killing = false,
   notificationCount = 0,
+  phoneConnected = false,
+  latencyMs = null,
+  remoteHost = null,
   onSelectTab,
   onKillSwitch,
 }: SidebarNavProps) {
@@ -28,10 +34,16 @@ export function SidebarNav({
     <aside className="flex w-56 shrink-0 p-3 flex-col min-h-0">
       <div className="liquid-glass-elevated rounded-xl p-3 flex-1 flex flex-col justify-between gap-4 min-h-0">
         <div className="flex flex-col gap-3">
-          <div className="px-2">
-            <p className="text-[11px] font-semibold tracking-wider text-dark-on-surface-variant/75 uppercase">
-              Command Suite
-            </p>
+          <div className="px-1.5 flex items-center gap-2.5 pb-2 border-b border-white/10">
+            <img src="/icon.png" alt="SideKick" className="w-7 h-7 object-contain shrink-0" />
+            <div className="min-w-0">
+              <p className="font-headline text-sm font-semibold text-dark-on-surface leading-tight truncate">
+                SideKick
+              </p>
+              <p className="font-mono text-[10px] text-dark-on-surface-variant truncate">
+                v1.6.0 · {phoneConnected ? `LAN ${latencyMs ?? 14}ms` : remoteHost ? 'VPN Ready' : 'Waiting'}
+              </p>
+            </div>
           </div>
 
           <nav aria-label="Desktop navigation" className="flex flex-col gap-1">

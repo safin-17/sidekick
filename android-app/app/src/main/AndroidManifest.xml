@@ -105,6 +105,30 @@
                 android:resource="@xml/pinned_output_widget_info" />
         </receiver>
 
+        <receiver
+            android:name=".widgets.QuickMicWidgetReceiver"
+            android:exported="true"
+            android:label="SideKick Quick Mic">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/quick_mic_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widgets.PcMiniRemoteWidgetReceiver"
+            android:exported="true"
+            android:label="SideKick PC Mini Remote">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/pc_mini_remote_widget_info" />
+        </receiver>
+
         <service
             android:name=".widgets.SideKickTileService"
             android:exported="true"

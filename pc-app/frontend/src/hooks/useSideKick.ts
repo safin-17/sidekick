@@ -5,6 +5,7 @@ import type {
   AutomationTriggerType,
   ClipboardItem,
   DiagnosticCheck,
+  FileTransferItem,
   PhoneNotification,
   PinnedItem,
   QrPairingData,
@@ -18,6 +19,7 @@ export function useSideKick() {
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
   const [pinned, setPinned] = useState<PinnedItem[]>([]);
   const [automations, setAutomations] = useState<AutomationRule[]>([]);
+  const [fileTransfers, setFileTransfers] = useState<FileTransferItem[]>([]);
   const [notifications, setNotifications] = useState<PhoneNotification[]>([]);
   const [clipboardItems, setClipboardItems] = useState<ClipboardItem[]>([]);
   const [qr, setQr] = useState<QrPairingData | null>(null);
@@ -46,13 +48,14 @@ export function useSideKick() {
 
   const fetchInitial = useCallback(async () => {
     try {
-      const [statusRes, timeRes, pinnedRes, qrRes, notifRes, autoRes] = await Promise.all([
+      const [statusRes, timeRes, pinnedRes, qrRes, notifRes, autoRes, filesRes] = await Promise.all([
         fetch('/api/status'),
         fetch('/api/timeline'),
         fetch('/api/pinned'),
         fetch('/api/pairing/qr'),
         fetch('/api/notifications'),
         fetch('/api/automations'),
+        fetch('/api/files'),
       ]);
       if (statusRes.ok) setStatus(await statusRes.json());
       if (timeRes.ok) {
@@ -71,6 +74,10 @@ export function useSideKick() {
       if (autoRes.ok) {
         const data = await autoRes.json();
         setAutomations(data.items ?? []);
+      }
+      if (filesRes.ok) {
+        const data = await filesRes.json();
+        setFileTransfers(data.items ?? []);
       }
     } catch {
       showToast('Backend unreachable — waiting for SideKick server...');
@@ -116,6 +123,10 @@ export function useSideKick() {
             setNotifications((frame.payload?.items ?? []) as PhoneNotification[]);
           } else if (frame.type === 'automations_sync') {
             setAutomations((frame.payload?.items ?? []) as AutomationRule[]);
+          } else if (frame.type === 'pinned_sync') {
+            setPinned((frame.payload?.items ?? []) as PinnedItem[]);
+          } else if (frame.type === 'files_sync') {
+            setFileTransfers((frame.payload?.items ?? []) as FileTransferItem[]);
           } else if (frame.type === 'toast') {
             if (frame.payload?.message) showToast(String(frame.payload.message));
           } else if (frame.type === 'kill_switch') {
@@ -483,11 +494,65 @@ export function useSideKick() {
     [showToast],
   );
 
+  const pushClipboardImage = useCallback(
+    async (itemId?: string): Promise<boolean> => {
+      const res = await fetch('/api/clipboard/push-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(itemId ? { item_id: itemId } : {}),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        if (d.ok) {
+          showToast(d.delivered ? 'Image sent to phone clipboard ✓' : 'Phone offline — image saved');
+          return true;
+        }
+        showToast(d.error || 'No image in clipboard');
+        return false;
+      }
+      showToast('Failed to push image');
+      return false;
+    },
+    [showToast],
+  );
+
+  const sendFilesToPhone = useCallback(
+    async (files: FileList | File[]): Promise<boolean> => {
+      let okAll = true;
+      for (const file of Array.from(files)) {
+        const fd = new FormData();
+        fd.append('file', file);
+        const res = await fetch('/api/files/send-to-phone', { method: 'POST', body: fd });
+        if (res.ok) {
+          showToast(`Sent ${file.name} to phone ✓`);
+        } else {
+          okAll = false;
+          showToast(`Failed to send ${file.name}`);
+        }
+      }
+      return okAll;
+    },
+    [showToast],
+  );
+
+  const openTransfersFolder = useCallback(async () => {
+    await fetch('/api/files/open-folder', { method: 'POST' });
+  }, []);
+
+  const deleteFileTransfer = useCallback(
+    async (id: string) => {
+      const res = await fetch(`/api/files/${id}`, { method: 'DELETE' });
+      if (res.ok) showToast('Transfer removed');
+    },
+    [showToast],
+  );
+
   return {
     status,
     timeline,
     pinned,
     automations,
+    fileTransfers,
     notifications,
     clipboardItems,
     qr,
@@ -502,6 +567,10 @@ export function useSideKick() {
     fetchClipboardHistory,
     deleteClipboardItem,
     pushClipboard,
+    pushClipboardImage,
+    sendFilesToPhone,
+    openTransfersFolder,
+    deleteFileTransfer,
     sendQuickNote,
     deletePinned,
     createAutomation,

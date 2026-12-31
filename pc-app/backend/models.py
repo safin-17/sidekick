@@ -165,6 +165,7 @@ class SecretsUpdateRequest(BaseModel):
 class PairingPayload(BaseModel):
     v: int = 1
     host: str
+    remote_host: str | None = None
     port: int
     token: str
     device: str

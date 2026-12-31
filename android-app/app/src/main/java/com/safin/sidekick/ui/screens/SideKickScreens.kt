@@ -42,6 +42,9 @@ import android.graphics.BitmapFactory
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.ModeNight
@@ -117,7 +120,7 @@ fun HomeScreen(
     var noteDialogOpen by remember { mutableStateOf(false) }
 
     val statusColor = when (syncState.connectionState) {
-        LanConnectionState.LAN -> LiquidTokens.StatusLan
+        LanConnectionState.LAN, LanConnectionState.REMOTE -> LiquidTokens.StatusLan
         LanConnectionState.CLOUD -> LiquidTokens.StatusCloud
         LanConnectionState.OFFLINE -> LiquidTokens.StatusOffline
     }
@@ -473,11 +476,13 @@ fun PcRemoteScreen(
     syncState: SyncUiState,
     onPcControl: (String, Int?) -> Unit,
     onOpenPcApp: (String, String) -> Unit,
+    onSendFiles: () -> Unit,
     onCaptureScreenshot: () -> Unit,
     onSaveScreenshot: (String) -> Unit,
     onShareScreenshot: (String) -> Unit,
     onDeleteScreenshot: () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     var volumeSlider by remember { mutableFloatStateOf(50f) }
     var brightnessSlider by remember { mutableFloatStateOf(70f) }
     var confirmSleep by remember { mutableStateOf(false) }
@@ -595,8 +600,33 @@ fun PcRemoteScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Fast File Transfer", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Button(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSendFiles()
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.Primary, contentColor = LiquidTokens.OnPrimary)
+                ) {
+                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Send Files", fontSize = 12.sp)
+                }
+            }
+            Text("Pick any photo, video, PDF, or file to beam to your PC over LAN or Remote VPN.", color = LiquidTokens.OnSurfaceVariant, fontSize = 12.sp)
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth().liquidGlassCard(RoundedCornerShape(26.dp)).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("Live PC Screenshot", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Button(onClick = onCaptureScreenshot, shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.Primary, contentColor = LiquidTokens.OnPrimary)) {
+                Button(onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onCaptureScreenshot()
+                }, shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.Primary, contentColor = LiquidTokens.OnPrimary)) {
                     Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Capture", fontSize = 12.sp)

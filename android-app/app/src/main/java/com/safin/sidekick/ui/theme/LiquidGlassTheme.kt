@@ -154,6 +154,15 @@ fun Modifier.liquidCrimsonGlass(shape: Shape = CircleShape): Modifier = this
     )
     .border(1.dp, Color(0x73FCA5A5), shape)
 
+fun Modifier.liquidSuccessGlass(shape: Shape = CircleShape): Modifier = this
+    .clip(shape)
+    .background(
+        brush = Brush.linearGradient(
+            colors = listOf(Color(0x6610B981), Color(0x8C0284C7))
+        )
+    )
+    .border(1.dp, Color(0x806EE7B7), shape)
+
 @Composable
 fun TierPillBadge(tier: AiTier, highlighted: Boolean = false, modifier: Modifier = Modifier) {
     val accent = LiquidTokens.tierColor(tier)
