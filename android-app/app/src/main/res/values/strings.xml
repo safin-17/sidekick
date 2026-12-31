@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Allows SideKick to search contacts, type messages, and tap Send inside Messenger, Instagram, WhatsApp, and Telegram when you ask it to.</string>
+</resources>

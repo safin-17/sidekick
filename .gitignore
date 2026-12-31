@@ -1,0 +1,41 @@
+# Runtime data, databases, logs, secrets & keystores
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+.env.*
+*.jks
+*.keystore
+
+# Shipped binaries & generated OTA manifest
+SideKick-app/
+SideKick.exe
+SideKick-v*.apk
+SideKick-update.json
+
+# Python / PyInstaller
+pc-app/.venv/
+pc-app/build/
+pc-app/dist/
+pc-app/.pytest_cache/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Node / Vite
+pc-app/frontend/node_modules/
+pc-app/frontend/dist/
+
+# Android / Gradle
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/.idea/
+*.iml
+
+# OS / Editor
+.DS_Store
+Thumbs.db

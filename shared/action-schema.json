@@ -1,0 +1,393 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sidekick.local/schemas/action-schema.json",
+  "title": "SideKick Action Plan Schema",
+  "description": "Strict shared JSON action schema enforced across all 6 AI inference tiers on both Android and Windows PC.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "plan_id",
+    "spoken_reply",
+    "requires_confirmation",
+    "confidence",
+    "steps"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "plan_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "ai_tier": {
+      "type": "string",
+      "enum": [
+        "LOCAL_RULE",
+        "LAPTOP",
+        "CLOUD_1",
+        "CLOUD_2",
+        "PHONE_LOCAL_AI",
+        "QUEUED"
+      ],
+      "description": "Display badges: [Local Rule], [Laptop], [Cloud 1], [Cloud 2], [Phone Local AI], [Queued]"
+    },
+    "spoken_reply": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+    },
+    "requires_confirmation": {
+      "type": "boolean"
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 12,
+      "items": {
+        "$ref": "#/$defs/actionStep"
+      }
+    }
+  },
+  "$defs": {
+    "checklistItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "checked"],
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "checked": { "type": "boolean" }
+      }
+    },
+    "actionStep": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "app_name"],
+          "properties": {
+            "action": { "const": "open_app" },
+            "app_name": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "package_name": { "type": "string", "maxLength": 200 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "hour", "minute"],
+          "properties": {
+            "action": { "const": "create_alarm" },
+            "hour": { "type": "integer", "minimum": 0, "maximum": 23 },
+            "minute": { "type": "integer", "minimum": 0, "maximum": 59 },
+            "label": { "type": "string", "maxLength": 120 },
+            "days": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "duration_seconds"],
+          "properties": {
+            "action": { "const": "create_timer" },
+            "duration_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+            "label": { "type": "string", "maxLength": 120 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "title"],
+          "properties": {
+            "action": { "const": "create_reminder" },
+            "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "due_iso": { "type": "string", "maxLength": 64 },
+            "notes": { "type": "string", "maxLength": 1000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "title", "start_iso"],
+          "properties": {
+            "action": { "const": "calendar_event" },
+            "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "start_iso": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "end_iso": { "type": "string", "maxLength": 64 },
+            "location": { "type": "string", "maxLength": 200 },
+            "notes": { "type": "string", "maxLength": 1000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "query"],
+          "properties": {
+            "action": { "const": "find_contact" },
+            "query": { "type": "string", "minLength": 1, "maxLength": 120 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "recipient_query", "body"],
+          "properties": {
+            "action": { "const": "draft_sms" },
+            "recipient_query": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "phone_number": { "type": "string", "maxLength": 40 },
+            "body": { "type": "string", "minLength": 1, "maxLength": 1600 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "recipient_query", "body"],
+          "properties": {
+            "action": { "const": "send_sms" },
+            "recipient_query": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "phone_number": { "type": "string", "maxLength": 40 },
+            "body": { "type": "string", "minLength": 1, "maxLength": 1600 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "recipient_query", "body"],
+          "properties": {
+            "action": { "const": "draft_whatsapp" },
+            "recipient_query": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "phone_number": { "type": "string", "maxLength": 40 },
+            "body": { "type": "string", "minLength": 1, "maxLength": 1600 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "text"],
+          "properties": {
+            "action": { "const": "clipboard_write" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 10000 },
+            "target": {
+              "type": "string",
+              "enum": ["phone", "pc", "both"],
+              "default": "phone"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "title"],
+          "properties": {
+            "action": { "const": "update_widget" },
+            "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "body": { "type": "string", "maxLength": 1000 },
+            "checklist_items": {
+              "type": "array",
+              "maxItems": 30,
+              "items": { "$ref": "#/$defs/checklistItem" }
+            },
+            "mode": {
+              "type": "string",
+              "enum": ["replace", "append"],
+              "default": "replace"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "app_name", "recipient", "message"],
+          "properties": {
+            "action": { "const": "send_app_message" },
+            "app_name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "recipient": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "message": { "type": "string", "minLength": 1, "maxLength": 1600 },
+            "auto_send": { "type": "boolean", "default": true }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "app_name", "query"],
+          "properties": {
+            "action": { "const": "in_app_search" },
+            "app_name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "query": { "type": "string", "minLength": 1, "maxLength": 240 },
+            "play_first": { "type": "boolean", "default": false }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "notification_key", "message"],
+          "properties": {
+            "action": { "const": "reply_notification" },
+            "notification_key": { "type": "string", "minLength": 1, "maxLength": 300 },
+            "app_name": { "type": "string", "maxLength": 80 },
+            "sender": { "type": "string", "maxLength": 120 },
+            "message": { "type": "string", "minLength": 1, "maxLength": 1600 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "command"],
+          "properties": {
+            "action": { "const": "phone_control" },
+            "command": {
+              "type": "string",
+              "enum": [
+                "volume_up",
+                "volume_down",
+                "mute",
+                "unmute",
+                "set_volume",
+                "dnd_on",
+                "dnd_off",
+                "media_play_pause",
+                "media_next",
+                "media_prev"
+              ]
+            },
+            "value": { "type": "integer", "minimum": 0, "maximum": 100 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "goal"],
+          "properties": {
+            "action": { "const": "screen_task" },
+            "app_name": { "type": "string", "maxLength": 80 },
+            "goal": { "type": "string", "minLength": 1, "maxLength": 400 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "command"],
+          "properties": {
+            "action": { "const": "pc_control" },
+            "command": {
+              "type": "string",
+              "enum": [
+                "media_play_pause",
+                "media_next",
+                "media_prev",
+                "volume_up",
+                "volume_down",
+                "mute",
+                "unmute",
+                "set_volume",
+                "brightness_up",
+                "brightness_down",
+                "set_brightness",
+                "lock_pc",
+                "sleep_pc",
+                "screen_off",
+                "screenshot"
+              ]
+            },
+            "value": { "type": "integer", "minimum": 0, "maximum": 100 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action"],
+          "properties": {
+            "action": { "const": "open_pc_app" },
+            "app_name": { "type": "string", "maxLength": 120 },
+            "url": { "type": "string", "maxLength": 1000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "name", "action_command"],
+          "properties": {
+            "action": { "const": "create_automation" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "target": {
+              "type": "string",
+              "enum": ["pc", "phone", "both"],
+              "default": "pc"
+            },
+            "trigger_type": {
+              "type": "string",
+              "enum": [
+                "schedule_daily",
+                "delay_minutes",
+                "interval_minutes",
+                "battery_below",
+                "battery_above",
+                "charging_started",
+                "notification_match",
+                "phone_connected",
+                "phone_disconnected",
+                "manual"
+              ],
+              "default": "manual"
+            },
+            "trigger_config": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "action_command": { "type": "string", "minLength": 1, "maxLength": 400 },
+            "action_steps": {
+              "type": "array",
+              "maxItems": 6,
+              "items": { "type": "object" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "name_or_id"],
+          "properties": {
+            "action": { "const": "run_automation" },
+            "name_or_id": { "type": "string", "minLength": 1, "maxLength": 120 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "op"],
+          "properties": {
+            "action": { "const": "manage_automation" },
+            "op": {
+              "type": "string",
+              "enum": ["enable", "disable", "delete", "list"]
+            },
+            "name_or_id": { "type": "string", "maxLength": 120 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "text"],
+          "properties": {
+            "action": { "const": "answer_only" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+          }
+        }
+      ]
+    }
+  }
+}
