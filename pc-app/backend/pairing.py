@@ -3,11 +3,23 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import socket
+import subprocess
+import sys
 from typing import Any
 
 from .config import ConfigManager, get_lan_ip
 from .models import PairingPayload
+
+_CGNAT_RE = re.compile(r"\b(100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b")
+
+
+def _extract_cgnat_ip(ips: list[str]) -> str | None:
+    for ip in ips:
+        if _CGNAT_RE.fullmatch(ip):
+            return ip
+    return None
 
 
 def get_remote_vpn_ip() -> str | None:
@@ -18,17 +30,26 @@ def get_remote_vpn_ip() -> str | None:
             ip = info[4][0]
             if ip not in candidates:
                 candidates.append(ip)
-        for ip in candidates:
-            parts = ip.split(".")
-            if len(parts) == 4 and parts[0] == "100":
-                try:
-                    second = int(parts[1])
-                    if 64 <= second <= 127:
-                        return ip
-                except ValueError:
-                    continue
+        found = _extract_cgnat_ip(candidates)
+        if found:
+            return found
     except Exception:
         pass
+
+    if sys.platform == "win32":
+        try:
+            res = subprocess.run(
+                ["ipconfig"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            match = _CGNAT_RE.search(res.stdout or "")
+            if match:
+                return match.group(1)
+        except Exception:
+            pass
     return None
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
 import threading
 import time
@@ -12,6 +13,7 @@ import httpx
 
 from .config import ConfigManager
 from .models import AiTier, RoutingMode, validate_action_plan
+from .ollama_helper import ensure_ollama_running
 
 SYSTEM_PROMPT = """You are SideKick, a context-aware personal voice assistant planner controlling a user's Android phone and Windows PC.
 Understand natural language, English, Banglish (Bengali in Latin script), typos, pronouns ("him", "her", "that", "it"), and follow-ups ("make it 8:30 instead") using the conversation history and live device context below.
@@ -41,6 +43,7 @@ Allowed action objects:
 - {"action": "screen_task", "app_name": "<optional app>", "goal": "<natural language on-screen goal>"}
 - {"action": "pc_control", "command": "media_play_pause|media_next|media_prev|volume_up|volume_down|mute|unmute|set_volume|brightness_up|brightness_down|set_brightness|lock_pc|sleep_pc|screen_off|screenshot", "value": 0-100}
 - {"action": "open_pc_app", "app_name": "<optional app>", "url": "<optional url>"}
+- {"action": "read_pc_screen", "copy_to_clipboard": true, "prompt": "<optional question about screen text>"}
 - {"action": "create_automation", "name": "...", "target": "pc|phone|both", "trigger_type": "schedule_daily|delay_minutes|interval_minutes|battery_below|battery_above|charging_started|notification_match|phone_connected|phone_disconnected|manual", "trigger_config": {...}, "action_command": "<natural language command to run>"}
 - {"action": "run_automation", "name_or_id": "..."}
 - {"action": "manage_automation", "op": "enable|disable|delete|list", "name_or_id": "..."}
@@ -151,6 +154,7 @@ _STEP_ALLOWED_KEYS: dict[str, set[str]] = {
     "screen_task": {"action", "app_name", "goal"},
     "pc_control": {"action", "command", "value"},
     "open_pc_app": {"action", "app_name", "url"},
+    "read_pc_screen": {"action", "copy_to_clipboard", "prompt"},
     "create_automation": {"action", "name", "target", "trigger_type", "trigger_config", "action_command", "action_steps"},
     "run_automation": {"action", "name_or_id"},
     "manage_automation": {"action", "op", "name_or_id"},
@@ -285,6 +289,10 @@ def _sanitize_step(raw_step: Any, spoken_reply: str) -> dict[str, Any] | None:
             step["url"] = str(step["url"]).strip()[:1000]
         if not step.get("app_name") and not step.get("url"):
             return None
+    elif action == "read_pc_screen":
+        step["copy_to_clipboard"] = bool(step.get("copy_to_clipboard", True))
+        if "prompt" in step:
+            step["prompt"] = str(step["prompt"]).strip()[:400]
     elif action == "create_automation":
         name = str(step.get("name") or "").strip()[:120]
         action_cmd = str(step.get("action_command") or "").strip()[:400]
@@ -738,6 +746,21 @@ def parse_local_rule(transcript: str) -> dict[str, Any] | None:
             "steps": [{"action": "clipboard_write", "text": content, "target": "both"}],
         }
 
+    # Voice-activated Screen OCR
+    if re.search(
+        r"\b(?:read|ocr|scan|extract|copy(?:\s+the)?\s+text(?:\s+on|\s+from)?)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop)?\s*screen\b",
+        lower,
+    ):
+        return {
+            "schema_version": "1.0",
+            "plan_id": pid,
+            "ai_tier": AiTier.LOCAL_RULE.value,
+            "spoken_reply": "Reading text from your PC screen...",
+            "requires_confirmation": False,
+            "confidence": 0.95,
+            "steps": [{"action": "read_pc_screen", "copy_to_clipboard": True}],
+        }
+
     return None
 
 
@@ -1031,6 +1054,8 @@ class InferenceRouter:
             configured_model = str(self.config.data.get("lan_model") or "llama3.2:3b")
             online, models, probe_err = self._probe_ollama_models(ep, timeout_s=1.2)
             if not online:
+                if os.environ.get("SIDEKICK_DATA_DIR") is None and ("127.0.0.1:11434" in ep or "localhost:11434" in ep):
+                    threading.Thread(target=ensure_ollama_running, kwargs={"wait_s": 0.0}, daemon=True).start()
                 self._set_cooldown(AiTier.LAPTOP.value, 20.0)
                 trace.append(f"Tier 1 Laptop skipped (unreachable: {probe_err})")
             elif not models:
@@ -1162,11 +1187,18 @@ def run_diagnostics(
         }
     )
 
-    # Tier 1 Ollama / LM Studio — ok ONLY if HTTP 200 AND at least one model is pulled.
+    # Tier 1 Ollama / LM Studio — auto-start local Ollama if unreachable outside tests.
     ep = str(config.data.get("lan_endpoint") or "http://127.0.0.1:11434/v1").rstrip("/")
     t0 = time.time()
     try:
-        r = httpx.get(f"{ep}/models", timeout=1.5)
+        try:
+            r = httpx.get(f"{ep}/models", timeout=1.5)
+        except Exception:
+            if os.environ.get("SIDEKICK_DATA_DIR") is None and ("127.0.0.1:11434" in ep or "localhost:11434" in ep):
+                ensure_ollama_running(wait_s=16.0)
+                r = httpx.get(f"{ep}/models", timeout=2.0)
+            else:
+                raise
         ms = int((time.time() - t0) * 1000)
         if r.status_code == 200:
             models = [m.get("id") for m in (r.json().get("data") or []) if isinstance(m, dict) and m.get("id")][:3]

@@ -355,3 +355,296 @@ def open_pc_app_or_url(app_name: str = "", url: str = "") -> dict[str, Any]:
         return {"ok": True, "detail": f"Opened {lnk.stem} on PC"}
 
     return {"ok": False, "detail": f"Could not find PC app: {clean_app}"}
+
+
+# --- Trackpad / Mouse helpers (Win32 mouse_event) ---
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_WHEEL = 0x0800
+
+
+def move_pc_mouse(dx: int, dy: int) -> dict[str, Any]:
+    ix = max(-400, min(400, int(dx)))
+    iy = max(-400, min(400, int(dy)))
+    if sys.platform == "win32" and os.environ.get("SIDEKICK_DATA_DIR") is None:
+        try:
+            ctypes.windll.user32.mouse_event(_MOUSEEVENTF_MOVE, ix, iy, 0, 0)
+        except Exception:
+            return {"ok": False, "dx": ix, "dy": iy}
+    return {"ok": True, "dx": ix, "dy": iy}
+
+
+def click_pc_mouse(button: str = "left", double: bool = False) -> dict[str, Any]:
+    btn = (button or "left").strip().lower()
+    if btn == "right":
+        down, up = _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
+    elif btn == "middle":
+        down, up = _MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP
+    else:
+        btn = "left"
+        down, up = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
+    if sys.platform == "win32" and os.environ.get("SIDEKICK_DATA_DIR") is None:
+        try:
+            user32 = ctypes.windll.user32
+            for _ in range(2 if double else 1):
+                user32.mouse_event(down, 0, 0, 0, 0)
+                user32.mouse_event(up, 0, 0, 0, 0)
+                if double:
+                    time.sleep(0.05)
+        except Exception:
+            return {"ok": False, "button": btn, "double": double}
+    return {"ok": True, "button": btn, "double": double}
+
+
+def scroll_pc_mouse(delta: int) -> dict[str, Any]:
+    d = max(-10, min(10, int(delta)))
+    if sys.platform == "win32" and os.environ.get("SIDEKICK_DATA_DIR") is None:
+        try:
+            ctypes.windll.user32.mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, d * 120, 0)
+        except Exception:
+            return {"ok": False, "delta": d}
+    return {"ok": True, "delta": d}
+
+
+# --- Now Playing (WinRT GlobalSystemMediaTransportControls) ---
+_now_playing_cache: dict[str, Any] = {"ts": 0.0, "data": {"title": "", "artist": "", "app": "", "playing": False}}
+_now_playing_lock = threading.Lock()
+
+
+def get_now_playing(force: bool = False) -> dict[str, Any]:
+    if sys.platform != "win32" or os.environ.get("SIDEKICK_DATA_DIR") is not None:
+        return {"title": "", "artist": "", "app": "", "playing": False}
+    now = time.monotonic()
+    with _now_playing_lock:
+        if not force and (now - _now_playing_cache["ts"]) < 2.5:
+            return dict(_now_playing_cache["data"])
+
+    ps_script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+Function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(2000) | Out-Null
+    return $netTask.Result
+}
+[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime] | Out-Null
+$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$sess = $mgr.GetCurrentSession()
+if ($null -eq $sess) {
+    Write-Output '{"title":"","artist":"","app":"","playing":false}'
+    exit 0
+}
+$props = Await ($sess.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+$info = $sess.GetPlaybackInfo()
+$out = @{
+    title = [string]($props.Title)
+    artist = [string]($props.Artist)
+    app = [string]($sess.SourceAppUserModelId)
+    playing = ($info.PlaybackStatus -eq 'Playing')
+}
+Write-Output ($out | ConvertTo-Json -Compress)
+"""
+    data = {"title": "", "artist": "", "app": "", "playing": False}
+    try:
+        import json
+
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = (res.stdout or "").strip()
+        if raw.startswith("{"):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = {
+                    "title": str(parsed.get("title") or "").strip()[:160],
+                    "artist": str(parsed.get("artist") or "").strip()[:160],
+                    "app": str(parsed.get("app") or "").strip()[:80],
+                    "playing": bool(parsed.get("playing", False)),
+                }
+    except Exception:
+        pass
+    with _now_playing_lock:
+        _now_playing_cache["ts"] = time.monotonic()
+        _now_playing_cache["data"] = data
+    return dict(data)
+
+
+# --- Voice-Activated Screen OCR (Windows 11 Built-in WinRT OCR, 100% offline) ---
+def ocr_pc_screen(data_dir: Path | None = None, copy_to_clipboard: bool = True) -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"ok": False, "text": "", "copied": False, "char_count": 0, "error": "OCR requires Windows"}
+    if os.environ.get("SIDEKICK_DATA_DIR") is not None:
+        return {"ok": True, "text": "Sample OCR text", "copied": bool(copy_to_clipboard), "char_count": 15}
+
+    out_dir = data_dir or get_app_data_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_png = out_dir / "tmp_ocr.png"
+    try:
+        from PIL import ImageGrab
+
+        img = ImageGrab.grab().convert("RGB")
+        img.save(tmp_png, format="PNG")
+    except Exception as exc:
+        return {"ok": False, "text": "", "copied": False, "char_count": 0, "error": f"Screen grab failed: {exc}"}
+
+    escaped_path = str(tmp_png).replace("'", "''")
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
+Function Await($WinRtTask, $ResultType) {{
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(8000) | Out-Null
+    return $netTask.Result
+}}
+[Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped_path}')) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) {{
+    $lang = [Windows.Globalization.Language]::new('en-US')
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+}}
+$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+$stream.Dispose()
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Write-Output ($result.Lines | ForEach-Object {{ $_.Text }})
+"""
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=14,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        text = (res.stdout or "").strip()
+        if res.returncode != 0 and not text:
+            err = (res.stderr or "WinRT OCR failed").strip()[:200]
+            return {"ok": False, "text": "", "copied": False, "char_count": 0, "error": err}
+        copied = False
+        if copy_to_clipboard and text:
+            try:
+                import pyperclip
+
+                pyperclip.copy(text)
+                copied = True
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "text": text,
+            "copied": copied,
+            "char_count": len(text),
+            "detail": f"Extracted {len(text)} chars" + (" & copied to clipboard" if copied else "") if text else "No readable text found on screen",
+        }
+    except Exception as exc:
+        return {"ok": False, "text": "", "copied": False, "char_count": 0, "error": f"OCR error: {exc}"}
+    finally:
+        try:
+            if tmp_png.exists():
+                tmp_png.unlink()
+        except OSError:
+            pass
+
+
+# --- Windows Toast Notification Listener (PC -> Phone Mirror) ---
+def poll_windows_notifications(since_ids: set[int]) -> list[dict[str, Any]]:
+    if sys.platform != "win32" or os.environ.get("SIDEKICK_DATA_DIR") is not None:
+        return []
+    ps_script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+Function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(2000) | Out-Null
+    return $netTask.Result
+}
+[Windows.UI.Notifications.Management.UserNotificationListener, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+$listener = [Windows.UI.Notifications.Management.UserNotificationListener]::Current
+$access = $listener.GetAccessStatus()
+if ($access -ne 'Allowed') {
+    Write-Output '[]'
+    exit 0
+}
+$notifs = Await ($listener.GetNotificationsAsync([Windows.UI.Notifications.NotificationKinds]::Toast)) ([System.Collections.Generic.IReadOnlyList[Windows.UI.Notifications.UserNotification]])
+$out = @()
+foreach ($n in $notifs) {
+    $app = [string]($n.AppInfo.DisplayInfo.DisplayName)
+    if ($app -match 'SideKick') { continue }
+    $binding = $n.Notification.Visual.GetBinding([Windows.UI.Notifications.KnownNotificationBindings]::ToastGeneric)
+    $texts = @()
+    if ($binding) {
+        foreach ($t in $binding.GetTextElements()) {
+            if ($t.Text) { $texts += [string]$t.Text }
+        }
+    }
+    $title = if ($texts.Count -ge 1) { $texts[0] } else { '' }
+    $body = if ($texts.Count -ge 2) { ($texts[1..($texts.Count-1)] -join ' ') } else { '' }
+    if ($title -or $body) {
+        $out += @{ id = [int]$n.Id; app_name = $app; title = $title; body = $body }
+    }
+}
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Write-Output ($out | ConvertTo-Json -Compress)
+"""
+    try:
+        import json
+
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = (res.stdout or "").strip()
+        if not raw or raw == "[]":
+            return []
+        parsed = json.loads(raw)
+        items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        fresh: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            nid = int(it.get("id") or 0)
+            if nid <= 0 or nid in since_ids:
+                continue
+            since_ids.add(nid)
+            app_name = str(it.get("app_name") or "Windows").strip()
+            title = str(it.get("title") or app_name).strip()
+            if "sidekick" in app_name.lower() or "sidekick" in title.lower():
+                continue
+            fresh.append(
+                {
+                    "id": nid,
+                    "app_name": app_name[:80],
+                    "title": title[:160],
+                    "body": str(it.get("body") or "").strip()[:500],
+                }
+            )
+        return fresh
+    except Exception:
+        return []

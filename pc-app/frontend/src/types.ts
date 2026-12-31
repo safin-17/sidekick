@@ -73,6 +73,8 @@ export interface SideKickStatus {
   cloud2_model?: string;
   notification_toasts_enabled?: boolean;
   auto_otp_clipboard?: boolean;
+  mirror_pc_notifications?: boolean;
+  wake_word_enabled?: boolean;
   notification_toast_apps?: string[];
   notification_count?: number;
   active_progress_count?: number;

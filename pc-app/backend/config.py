@@ -122,6 +122,8 @@ class ConfigManager:
             "cloud2_model": "llama-3.1-8b-instant",
             "notification_toasts_enabled": True,
             "auto_otp_clipboard": True,
+            "mirror_pc_notifications": True,
+            "wake_word_enabled": False,
             "notification_toast_apps": [
                 "Messenger",
                 "WhatsApp",
@@ -187,6 +189,8 @@ class ConfigManager:
             "notification_toasts_enabled",
             "notification_toast_apps",
             "auto_otp_clipboard",
+            "mirror_pc_notifications",
+            "wake_word_enabled",
         }
         for key, value in updates.items():
             if key in allowed and value is not None:

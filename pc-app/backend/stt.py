@@ -73,6 +73,10 @@ class VoiceRecorder:
         self._speech_detected = False
         self._noise_floor = 0.012
         self._ambient_samples: list[float] = []
+        self._wake_running = False
+        self._wake_thread: threading.Thread | None = None
+        self._on_wake: Callable[[], None] | None = None
+        self._wake_cooldown_until = 0.0
 
     def set_event_callback(self, cb: Callable[[str, dict[str, Any]], None] | None) -> None:
         self._on_event = cb
@@ -117,6 +121,7 @@ class VoiceRecorder:
         return {
             "recording": self._recording,
             "transcribing": self._transcribing,
+            "wake_word_enabled": self._wake_running,
             "microphone_available": mic_ok,
             "microphone_name": mic_name,
             "faster_whisper_installed": whisper_available,
@@ -416,3 +421,79 @@ class VoiceRecorder:
         finally:
             with self._lock:
                 self._transcribing = False
+
+    # --- Optional Hands-Free Wake Word ("Hey SideKick") ---
+    def start_wake_word(self, on_detected: Callable[[], None]) -> bool:
+        """Listen passively with zero Whisper CPU during silence; fires on_detected on 'hey sidekick'."""
+        self._on_wake = on_detected
+        if self._wake_running:
+            return True
+        try:
+            import numpy as np  # noqa: F401
+            import sounddevice as sd  # noqa: F401
+        except Exception:
+            return False
+        self._wake_running = True
+        t = threading.Thread(target=self._wake_loop, daemon=True)
+        self._wake_thread = t
+        t.start()
+        return True
+
+    def stop_wake_word(self) -> None:
+        self._wake_running = False
+
+    def _wake_loop(self) -> None:
+        import numpy as np
+        import sounddevice as sd
+
+        chunk_samples = int(self.SAMPLE_RATE * 0.25)
+        max_burst_chunks = 7  # ~1.75s max wake utterance
+        energy_threshold = 0.022
+
+        while self._wake_running:
+            if self._recording or self._transcribing or time.monotonic() < self._wake_cooldown_until:
+                time.sleep(0.25)
+                continue
+            try:
+                with sd.InputStream(samplerate=self.SAMPLE_RATE, channels=1, dtype="float32", blocksize=chunk_samples) as st:
+                    burst: list[Any] = []
+                    silent_after = 0
+                    while self._wake_running and not self._recording and not self._transcribing:
+                        data, _overflow = st.read(chunk_samples)
+                        rms = float(np.sqrt(np.mean(np.square(data))))
+                        if not burst:
+                            if rms < energy_threshold:
+                                continue
+                            burst.append(data.copy())
+                        else:
+                            burst.append(data.copy())
+                            if rms < energy_threshold * 0.7:
+                                silent_after += 1
+                            else:
+                                silent_after = 0
+                            if silent_after >= 2 or len(burst) >= max_burst_chunks:
+                                break
+                if not burst or not self._wake_running or self._recording or self._transcribing:
+                    continue
+                audio = np.concatenate(burst, axis=0).flatten().astype(np.float32)
+                if audio.size < int(self.SAMPLE_RATE * 0.45):
+                    continue
+                model = self._load_whisper()
+                segments, _ = model.transcribe(
+                    audio,
+                    beam_size=1,
+                    vad_filter=True,
+                    condition_on_previous_text=False,
+                    initial_prompt="Hey SideKick, SideKick",
+                )
+                heard = " ".join(s.text.strip() for s in segments if s.text.strip()).lower()
+                if any(p in heard for p in ("hey sidekick", "hey side kick", "sidekick", "side kick")):
+                    self._wake_cooldown_until = time.monotonic() + 4.0
+                    cb = self._on_wake
+                    if cb is not None:
+                        try:
+                            cb()
+                        except Exception:
+                            pass
+            except Exception:
+                time.sleep(0.8)

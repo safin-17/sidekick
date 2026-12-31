@@ -134,6 +134,19 @@ class SettingsPatchRequest(BaseModel):
     notification_toasts_enabled: bool | None = None
     notification_toast_apps: list[str] | None = None
     auto_otp_clipboard: bool | None = None
+    mirror_pc_notifications: bool | None = None
+    wake_word_enabled: bool | None = None
+
+
+class PcNotifyPhoneRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    body: str = Field(default="", max_length=600)
+    app_name: str = Field(default="SideKick PC", max_length=80)
+
+
+class PcOcrRequest(BaseModel):
+    copy_to_clipboard: bool = True
+    prompt: str = Field(default="", max_length=400)
 
 
 class PcControlRequest(BaseModel):

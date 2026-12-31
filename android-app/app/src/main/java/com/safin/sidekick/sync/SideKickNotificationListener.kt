@@ -248,6 +248,7 @@ class SideKickNotificationListener : NotificationListenerService() {
         val indeterminate = extras?.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false) ?: false
 
         val combinedLower = "$title $text $subText".lowercase()
+        if (isIgnoredNotification(pkg, title, text, combinedLower)) return null
         val isNoisySystem = NOISY_SYSTEM_PHRASES.any { combinedLower.contains(it) }
         val looksLikeProgressTask = !isNoisySystem && (
             progressMax > 0 ||
@@ -311,6 +312,28 @@ class SideKickNotificationListener : NotificationListenerService() {
             "wireless charging",
             "running in the background"
         )
+        private val IGNORED_NOTIF_PHRASES = listOf(
+            "chat heads active",
+            "chat head active",
+            "chat bubbles active",
+            "chat bubble active",
+            "bubbles active",
+            "start a conversation",
+            "messenger is displaying over other apps"
+        )
+        private val IGNORED_CONV_COUNT_REGEX = Regex("""^\d+\s+conversations?$""", RegexOption.IGNORE_CASE)
+
+        private fun isIgnoredNotification(pkg: String, title: String, text: String, combinedLower: String): Boolean {
+            if (IGNORED_NOTIF_PHRASES.any { combinedLower.contains(it) }) return true
+            if (IGNORED_CONV_COUNT_REGEX.matches(text.trim())) {
+                val pkgLow = pkg.lowercase()
+                val titleLow = title.lowercase()
+                if (pkgLow.contains("orca") || pkgLow.contains("messenger") ||
+                    titleLow.contains("chat head") || titleLow.contains("bubble")
+                ) return true
+            }
+            return false
+        }
 
         var onSnapshotChanged: ((List<MirroredNotification>) -> Unit)? = null
         var onPosted: ((MirroredNotification) -> Unit)? = null

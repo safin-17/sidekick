@@ -217,22 +217,29 @@ export function NotificationsPanel({
                           </div>
 
                           {thread ? (
-                            <div className="flex flex-col gap-1.5 pt-1">
+                            <div className="flex flex-col gap-2 pt-1.5">
                               {thread.map((m, idx) => {
                                 const isSelf = m.sender === 'You';
+                                const senderLabel = (m.sender || '').trim();
+                                const showSender =
+                                  Boolean(senderLabel) &&
+                                  senderLabel.toLowerCase() !== (n.title || '').trim().toLowerCase();
+                                const showTime = thread.length > 1;
                                 return (
                                   <div
                                     key={`${m.ts}-${idx}`}
-                                    className={`rounded-lg px-2.5 py-1.5 text-xs border max-w-[92%] ${
+                                    className={`rounded-[14px] px-4 py-2.5 text-[13px] leading-relaxed border max-w-[92%] ${
                                       isSelf
                                         ? 'self-end bg-dark-primary/20 border-dark-primary/40 text-dark-on-surface'
                                         : 'self-start bg-black/35 border-white/10 text-dark-on-surface-variant'
                                     }`}
                                   >
-                                    <div className="flex items-center gap-2 justify-between text-[9px] font-mono opacity-75 mb-0.5">
-                                      <span>{m.sender || n.title}</span>
-                                      <span className="tabular-nums">{formatTime(m.ts)}</span>
-                                    </div>
+                                    {(showSender || showTime) && (
+                                      <div className="flex items-center gap-3 justify-between text-[10px] font-mono opacity-75 mb-1">
+                                        <span>{showSender ? senderLabel : ''}</span>
+                                        {showTime && <span className="tabular-nums">{formatTime(m.ts)}</span>}
+                                      </div>
+                                    )}
                                     <p className="whitespace-pre-wrap break-words text-dark-on-surface">{m.text}</p>
                                   </div>
                                 );

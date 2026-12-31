@@ -32,6 +32,8 @@ from .models import (
     NotificationReplyRequest,
     OpenPcAppRequest,
     PcControlRequest,
+    PcNotifyPhoneRequest,
+    PcOcrRequest,
     PinnedItem,
     QuickNoteRequest,
     SecretsUpdateRequest,
@@ -40,8 +42,16 @@ from .models import (
     now_ms,
     validate_action_plan,
 )
+from .ollama_helper import ensure_ollama_running
 from .pairing import generate_qr_response
-from .pc_control import capture_screenshot_bytes, execute_pc_control, get_pc_brightness, open_pc_app_or_url
+from .pc_control import (
+    capture_screenshot_bytes,
+    execute_pc_control,
+    get_now_playing,
+    get_pc_brightness,
+    ocr_pc_screen,
+    open_pc_app_or_url,
+)
 from .router import InferenceRouter, run_diagnostics
 from .store import SideKickStore
 from .stt import VoiceRecorder
@@ -106,7 +116,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         finally:
             await automations.stop()
 
-    app = FastAPI(title="SideKick Companion API", version="1.6.0", lifespan=lifespan)
+    app = FastAPI(title="SideKick Companion API", version="1.7.0", lifespan=lifespan)
     app.state.config = config
     app.state.store = store
     app.state.hub = hub
@@ -118,6 +128,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app.state.active_command_task = None
     app.state.main_loop = None
     app.state.on_show_desktop = None
+    app.state.on_wake_word = None
 
     def _on_voice_event(event_type: str, payload: dict[str, Any]) -> None:
         loop = app.state.main_loop
@@ -209,7 +220,28 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "service": "sidekick-pc", "version": "1.6.0"}
+        return {"ok": True, "service": "sidekick-pc", "version": "1.7.0"}
+
+    @app.post("/api/ollama/start")
+    async def api_ollama_start() -> dict[str, Any]:
+        res = await asyncio.to_thread(ensure_ollama_running, 18.0)
+        router.invalidate_cache()
+        await hub.broadcast_tier_status(force=True)
+        return res
+
+    @app.post("/api/pc/ocr")
+    async def api_pc_ocr(req: PcOcrRequest | None = None) -> dict[str, Any]:
+        copy_flag = True if req is None else bool(req.copy_to_clipboard)
+        return await asyncio.to_thread(ocr_pc_screen, config.data_dir, copy_flag)
+
+    @app.get("/api/pc/now-playing")
+    async def api_pc_now_playing() -> dict[str, Any]:
+        return await asyncio.to_thread(get_now_playing, False)
+
+    @app.post("/api/pc/notify-phone")
+    async def api_pc_notify_phone(req: PcNotifyPhoneRequest) -> dict[str, Any]:
+        delivered = await hub.notify_phone(req.title, req.body, req.app_name)
+        return {"ok": True, "delivered": delivered}
 
     @app.post("/api/desktop/show")
     async def desktop_show() -> dict[str, Any]:
@@ -383,7 +415,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if isinstance(s, dict) and s.get("action") in ("create_automation", "run_automation", "manage_automation")
         ]
         pc_steps = [
-            s for s in steps_list if isinstance(s, dict) and s.get("action") in ("pc_control", "open_pc_app")
+            s
+            for s in steps_list
+            if isinstance(s, dict) and s.get("action") in ("pc_control", "open_pc_app", "read_pc_screen")
         ]
         needs_origin_confirm = (not dry_run) and bool(plan.get("requires_confirmation")) and (req.source == "pc")
 
@@ -407,11 +441,24 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     res = await asyncio.to_thread(
                         execute_pc_control, str(s.get("command") or ""), s.get("value"), config.data_dir
                     )
+                    steps_status.append({"label": str(res.get("detail") or "Executed on PC"), "state": "done", "ts": now_ms()})
+                elif s.get("action") == "read_pc_screen":
+                    copy_flag = bool(s.get("copy_to_clipboard", True))
+                    res = await asyncio.to_thread(ocr_pc_screen, config.data_dir, copy_flag)
+                    ocr_txt = str(res.get("text") or "").strip()
+                    if ocr_txt:
+                        preview = ocr_txt[:220] + ("…" if len(ocr_txt) > 220 else "")
+                        plan["spoken_reply"] = preview
+                        if copy_flag and hub.phone_ws is not None:
+                            await hub.send_to_phone("clipboard_push", {"text": ocr_txt, "source_device": "pc-ocr"})
+                    else:
+                        plan["spoken_reply"] = str(res.get("detail") or res.get("error") or "No text found on screen.")
+                    steps_status.append({"label": str(res.get("detail") or res.get("error") or "OCR complete"), "state": "done", "ts": now_ms()})
                 else:
                     res = await asyncio.to_thread(
                         open_pc_app_or_url, str(s.get("app_name") or ""), str(s.get("url") or "")
                     )
-                steps_status.append({"label": str(res.get("detail") or "Executed on PC"), "state": "done", "ts": now_ms()})
+                    steps_status.append({"label": str(res.get("detail") or "Executed on PC"), "state": "done", "ts": now_ms()})
             status_str = "completed"
         elif dry_run:
             status_str = "dry_run"
@@ -917,6 +964,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if "routing_mode" in updates:
             updates["routing_mode"] = updates["routing_mode"].value
         config.update(updates)
+        if "wake_word_enabled" in updates:
+            if updates["wake_word_enabled"]:
+                wake_cb = app.state.on_wake_word or (lambda: None)
+                recorder.start_wake_word(wake_cb)
+            else:
+                recorder.stop_wake_word()
         router.invalidate_cache()
         await hub.broadcast_tier_status(force=True)
         await hub.push_ai_config_to_phone()
@@ -925,7 +978,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             {
                 "device_name": config.data.get("device_name"),
                 "platform": "windows",
-                "version": "1.6.0",
+                "version": "1.7.0",
                 "routing_mode": config.data.get("routing_mode"),
                 "dry_run": bool(config.data.get("dry_run", False)),
             },

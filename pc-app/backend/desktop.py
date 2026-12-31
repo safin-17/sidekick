@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import configure_portable_env, get_app_data_dir, get_bundle_root
+from .ollama_helper import ensure_ollama_running as _ensure_ollama_running
 
 APP_USER_MODEL_ID = "com.safin.sidekick.companion"
 
@@ -363,41 +364,7 @@ def find_available_port(preferred: int) -> int:
 
 
 def ensure_ollama_running() -> None:
-    try:
-        import urllib.request
-
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=0.6) as resp:
-            if resp.status == 200:
-                return
-    except Exception:
-        pass
-
-    candidates = [
-        Path(r"D:\antigravityprojects\tools\Ollama\ollama.exe"),
-        Path(shutil.which("ollama") or ""),
-    ]
-    ollama_exe = next((p for p in candidates if str(p) and p.exists() and p.is_file()), None)
-    if ollama_exe is None:
-        return
-
-    try:
-        ollama_home = ollama_exe.parent
-        ollama_models = ollama_home / "models"
-        ollama_models.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["OLLAMA_HOST"] = "0.0.0.0:11434"
-        env["OLLAMA_MODELS"] = str(ollama_models)
-        env["OLLAMA_HOME"] = str(ollama_home)
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(
-            [str(ollama_exe), "serve"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-        )
-    except Exception:
-        pass
+    _ensure_ollama_running(wait_s=18.0)
 
 
 def main() -> None:
@@ -431,6 +398,7 @@ def main() -> None:
         config.runtime_port = port
         if api_ref is not None:
             fastapi_app.state.on_show_desktop = api_ref.show_main
+            fastapi_app.state.on_wake_word = api_ref.toggle_spotlight
 
         uv_config = uvicorn.Config(fastapi_app, host="0.0.0.0", port=port, log_level="warning", log_config=None)
         server = uvicorn.Server(uv_config)
@@ -455,6 +423,11 @@ def main() -> None:
                 fastapi_app.state.clipboard_mgr.start_watcher()
             except Exception:
                 pass
+            if bool(config.data.get("wake_word_enabled", False)) and api_ref is not None:
+                try:
+                    fastapi_app.state.recorder.start_wake_word(api_ref.toggle_spotlight)
+                except Exception:
+                    pass
 
         for delay_s, fn in (
             (1.5, _start_mdns),
@@ -503,6 +476,10 @@ def main() -> None:
                 if app_obj is not None:
                     try:
                         app_obj.state.clipboard_mgr.stop_watcher()
+                    except Exception:
+                        pass
+                    try:
+                        app_obj.state.recorder.stop_wake_word()
                     except Exception:
                         pass
                 srv = state.get("server")

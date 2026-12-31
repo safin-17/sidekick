@@ -90,6 +90,8 @@ def test_bidirectional_lan_sync_telemetry_and_utilities(client: TestClient) -> N
         assert auto_sync["type"] == "automations_sync"
         pin_sync = phone_ws.receive_json()
         assert pin_sync["type"] == "pinned_sync"
+        media_sync = phone_ws.receive_json()
+        assert media_sync["type"] == "pc_media_status"
 
         phone_ws.send_json(
             {
@@ -383,6 +385,7 @@ def test_phone_kill_switch_cancels_pc_active_events(client: TestClient) -> None:
         phone_ws.receive_json()  # ai_config_sync
         phone_ws.receive_json()  # automations_sync
         phone_ws.receive_json()  # pinned_sync
+        phone_ws.receive_json()  # pc_media_status
         phone_ws.send_json({"type": "kill_switch", "payload": {"reason": "Phone Kill Switch", "source_device": "SM-A536E"}})
         # Round-trip HTTP call ensures handler has completed.
         items = client.get("/api/timeline").json()["items"]
@@ -507,6 +510,7 @@ def test_notification_mirror_and_quick_reply(client: TestClient) -> None:
         phone_ws.receive_json()  # ai_config_sync
         phone_ws.receive_json()  # automations_sync
         phone_ws.receive_json()  # pinned_sync
+        phone_ws.receive_json()  # pc_media_status
 
         phone_ws.send_json(
             {
@@ -735,6 +739,7 @@ def test_progress_notification_mirrored_without_toast(client: TestClient, monkey
         ws.receive_json()  # ai_config_sync
         ws.receive_json()  # automations_sync
         ws.receive_json()  # pinned_sync
+        ws.receive_json()  # pc_media_status
         ws.send_json(
             {
                 "type": "notification_posted",
@@ -768,7 +773,7 @@ def test_progress_notification_mirrored_without_toast(client: TestClient, monkey
 def test_notification_threads_icons_and_reply_history(client: TestClient) -> None:
     token = client.get("/api/pairing/qr").json()["payload"]["token"]
     with client.websocket_connect(f"/ws/phone?token={token}") as ws:
-        ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json()
+        ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json()
         ws.send_json({
             "type": "notification_posted",
             "payload": {
@@ -849,7 +854,7 @@ def test_file_transfer_and_image_clipboard_endpoints(client: TestClient) -> None
 def test_bidirectional_pinned_sync(client: TestClient) -> None:
     token = client.get("/api/pairing/qr").json()["payload"]["token"]
     with client.websocket_connect(f"/ws/phone?token={token}") as ws:
-        ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json()
+        ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json()
         ws.send_json({
             "type": "pinned_sync",
             "payload": {
@@ -865,6 +870,109 @@ def test_bidirectional_pinned_sync(client: TestClient) -> None:
     del_res = client.delete("/api/pinned/pin-phone-1")
     assert del_res.status_code == 200
     assert not any(p["id"] == "pin-phone-1" for p in client.get("/api/pinned").json()["items"])
+
+
+def test_read_pc_screen_schema_and_local_rule(client: TestClient) -> None:
+    from backend.router import parse_local_rule
+
+    plan = {
+        "schema_version": "1.0",
+        "plan_id": "ocr-1",
+        "ai_tier": "LOCAL_RULE",
+        "spoken_reply": "Reading PC screen.",
+        "requires_confirmation": False,
+        "confidence": 0.95,
+        "steps": [{"action": "read_pc_screen", "copy_to_clipboard": True}],
+    }
+    valid, errors = validate_action_plan(plan)
+    assert valid is True, errors
+
+    rule = parse_local_rule("read my pc screen")
+    assert rule is not None
+    assert rule["steps"][0]["action"] == "read_pc_screen"
+
+    r = client.post("/api/pc/ocr", json={"copy_to_clipboard": True})
+    assert r.status_code == 200
+    assert r.json()["ok"] is True
+    assert "text" in r.json()
+
+
+def test_messenger_chat_heads_filtered(client: TestClient) -> None:
+    token = client.get("/api/pairing/qr").json()["payload"]["token"]
+    with client.websocket_connect(f"/ws/phone?token={token}") as ws:
+        ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json(); ws.receive_json()
+        ws.send_json({
+            "type": "notification_snapshot",
+            "payload": {
+                "items": [
+                    {
+                        "key": "orca-head-1",
+                        "package_name": "com.facebook.orca",
+                        "app_name": "Messenger",
+                        "title": "Chat heads active",
+                        "text": "Start a conversation",
+                        "ts": 1700000002000,
+                        "can_reply": False,
+                    },
+                    {
+                        "key": "orca-real-1",
+                        "package_name": "com.facebook.orca",
+                        "app_name": "Messenger",
+                        "title": "Rafi",
+                        "text": "Hey bro!",
+                        "ts": 1700000002001,
+                        "can_reply": True,
+                    },
+                ]
+            },
+        })
+        ws.send_json({
+            "type": "notification_posted",
+            "payload": {
+                "key": "orca-head-2",
+                "package_name": "com.facebook.orca",
+                "app_name": "Messenger",
+                "title": "Chat heads active",
+                "text": "1 conversation",
+                "ts": 1700000002002,
+                "can_reply": False,
+            },
+        })
+        import time; time.sleep(0.15)
+
+    keys = [i["key"] for i in client.get("/api/notifications").json()["items"]]
+    assert "orca-head-1" not in keys
+    assert "orca-head-2" not in keys
+    assert "orca-real-1" in keys
+
+
+def test_v170_endpoints_and_vpn_cgnat(client: TestClient, monkeypatch) -> None:
+    from backend.pairing import _extract_cgnat_ip
+
+    assert _extract_cgnat_ip(["192.168.1.114", "100.84.22.10"]) == "100.84.22.10"
+    assert _extract_cgnat_ip(["192.168.1.114", "100.128.0.1"]) is None
+
+    monkeypatch.setattr(
+        "backend.main.ensure_ollama_running",
+        lambda wait_s=4.5: {"ok": True, "started": False, "detail": "mock ok"},
+    )
+    ol = client.post("/api/ollama/start")
+    assert ol.status_code == 200
+    assert ol.json()["ok"] is True
+
+    np = client.get("/api/pc/now-playing")
+    assert np.status_code == 200
+    assert "playing" in np.json()
+
+    nph = client.post("/api/pc/notify-phone", json={"title": "Test", "body": "Hello", "app_name": "SideKick PC"})
+    assert nph.status_code == 200
+    assert nph.json()["ok"] is True
+
+    st = client.patch("/api/settings", json={"mirror_pc_notifications": False, "wake_word_enabled": False})
+    assert st.status_code == 200
+    assert st.json()["mirror_pc_notifications"] is False
+    assert st.json()["wake_word_enabled"] is False
+
 
 
 

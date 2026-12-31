@@ -81,6 +81,25 @@
             android:taskAffinity=""
             android:theme="@style/Theme.SideKick.Overlay" />
 
+        <activity
+            android:name=".sync.ShareToPcActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="Send to PC (SideKick)"
+            android:noHistory="true"
+            android:theme="@style/Theme.SideKick.Overlay">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
         <receiver
             android:name=".widgets.AgentDockWidgetReceiver"
             android:exported="true"

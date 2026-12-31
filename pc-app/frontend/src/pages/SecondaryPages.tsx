@@ -466,12 +466,24 @@ export function SettingsPage({
       cloud2_model: string;
       notification_toasts_enabled: boolean;
       auto_otp_clipboard: boolean;
+      mirror_pc_notifications: boolean;
+      wake_word_enabled: boolean;
       notification_toast_apps: string[];
     }>,
   ) => void;
   onSaveSecrets: (payload: { gemini_api_key?: string; cloud2_api_key?: string }) => void;
   onRunDiagnostics: () => Promise<DiagnosticCheck[]>;
 }) {
+  const openExternal = (url: string) => {
+    if (window.pywebview?.api?.open_external) {
+      window.pywebview.api.open_external(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+  const [ollamaStarting, setOllamaStarting] = useState(false);
+  const [ollamaMsg, setOllamaMsg] = useState('');
+  const [testAlertSent, setTestAlertSent] = useState(false);
   const [lanEndpoint, setLanEndpoint] = useState(status?.lan_endpoint || 'http://127.0.0.1:11434/v1');
   const [lanModel, setLanModel] = useState(status?.lan_model || 'llama3.2:3b');
   const [cloud1Model, setCloud1Model] = useState(status?.cloud1_model || 'gemini-3.5-flash-lite');
@@ -537,6 +549,41 @@ export function SettingsPage({
     }
   };
 
+  const handleStartOllama = async () => {
+    setOllamaStarting(true);
+    setOllamaMsg('');
+    try {
+      const r = await fetch('/api/ollama/start', { method: 'POST' });
+      const d = await r.json();
+      setOllamaMsg(d.ok ? (d.started ? 'Started ✓' : 'Running ✓') : d.detail || 'Could not start');
+      if (d.ok) setChecks(await onRunDiagnostics());
+    } catch {
+      setOllamaMsg('Failed');
+    } finally {
+      setOllamaStarting(false);
+    }
+  };
+
+  const handleTestAlertPhone = async () => {
+    try {
+      const r = await fetch('/api/pc/notify-phone', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'SideKick PC Alert',
+          body: 'PC-to-Phone notification mirror is live!',
+          app_name: 'SideKick PC',
+        }),
+      });
+      if (r.ok) {
+        setTestAlertSent(true);
+        window.setTimeout(() => setTestAlertSent(false), 1800);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   return (
     <div className="flex flex-col gap-5 pb-8">
       <div className="liquid-glass rounded-xl p-5 flex items-center justify-between gap-4">
@@ -590,20 +637,92 @@ export function SettingsPage({
       <article className="liquid-glass rounded-xl p-5 flex flex-col gap-3">
         <div className="flex items-center gap-2">
           <Sparkles className="w-4 h-4 text-dark-primary" />
-          <h2 className="text-sm font-semibold">Quick Setup Guide: Free AI Fallback Chain</h2>
+          <h2 className="text-sm font-semibold">Quick Setup Guide: Free AI &amp; Remote Access</h2>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs text-dark-on-surface-variant">
-          <div className="rounded-md bg-black/35 border border-white/10 p-3 flex flex-col gap-1">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs text-dark-on-surface-variant">
+          <div className="rounded-md bg-black/35 border border-white/10 p-3 flex flex-col gap-1.5">
             <span className="font-semibold text-tier-laptop">1. Laptop LAN (Ollama, $0)</span>
-            <span>Install Ollama → run <code className="text-dark-primary">ollama pull llama3.2:3b</code>. It runs automatically on your RTX 4060 at port <code className="text-dark-primary">11434</code>.</span>
+            <span>
+              Install from{' '}
+              <button
+                type="button"
+                onClick={() => openExternal('https://ollama.com')}
+                className="text-dark-primary underline decoration-dark-primary/40 hover:decoration-dark-primary cursor-pointer"
+              >
+                ollama.com ↗
+              </button>{' '}
+              → run <code className="text-dark-primary">ollama pull llama3.2:3b</code>. Runs on your RTX 4060 at port{' '}
+              <code className="text-dark-primary">11434</code>.
+            </span>
           </div>
-          <div className="rounded-md bg-black/35 border border-white/10 p-3 flex flex-col gap-1">
+          <div className="rounded-md bg-black/35 border border-white/10 p-3 flex flex-col gap-1.5">
             <span className="font-semibold text-tier-cloud-one">2. Cloud 1 (Gemini Free)</span>
-            <span>Get a free API key at <code className="text-dark-primary">aistudio.google.com/apikey</code>, paste it below, and tap Save. Stored in Windows Credential Manager.</span>
+            <span>
+              Get a free API key at{' '}
+              <button
+                type="button"
+                onClick={() => openExternal('https://aistudio.google.com/apikey')}
+                className="text-dark-primary underline decoration-dark-primary/40 hover:decoration-dark-primary cursor-pointer"
+              >
+                aistudio.google.com/apikey ↗
+              </button>
+              , paste below, and click Save. Stored encrypted in Windows Credential Manager.
+            </span>
           </div>
-          <div className="rounded-md bg-black/35 border border-white/10 p-3 flex flex-col gap-1">
-            <span className="font-semibold text-tier-cloud-two">3. Cloud 2 (Groq Backup Free)</span>
-            <span>Get a free key at <code className="text-dark-primary">console.groq.com/keys</code>. SideKick auto-switches to it on HTTP 429 or timeout — plus unlocks Groq Whisper fallback!</span>
+          <div className="rounded-md bg-black/35 border border-white/10 p-3 flex flex-col gap-1.5">
+            <span className="font-semibold text-tier-cloud-two">3. Cloud 2 (Groq / Cerebras Free)</span>
+            <span>
+              Free key from{' '}
+              <button
+                type="button"
+                onClick={() => openExternal('https://console.groq.com/keys')}
+                className="text-dark-primary underline decoration-dark-primary/40 hover:decoration-dark-primary cursor-pointer"
+              >
+                console.groq.com/keys ↗
+              </button>{' '}
+              or{' '}
+              <button
+                type="button"
+                onClick={() => openExternal('https://cloud.cerebras.ai')}
+                className="text-dark-primary underline decoration-dark-primary/40 hover:decoration-dark-primary cursor-pointer"
+              >
+                cloud.cerebras.ai ↗
+              </button>
+              . Auto-switches on 429 or timeout.
+            </span>
+          </div>
+          <div className="rounded-md bg-black/35 border border-white/10 p-3 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="font-semibold text-tier-phone-local">4. Away from Home (NetBird / Tailscale Free)</span>
+              <span
+                className={`px-2 py-0.5 rounded-full font-mono text-[10px] border ${
+                  status?.remote_host
+                    ? 'bg-status-lan/15 border-status-lan/45 text-status-lan'
+                    : 'bg-white/5 border-white/15 text-dark-on-surface-variant'
+                }`}
+              >
+                {status?.remote_host ? `VPN ${status.remote_host}` : 'VPN Not Connected'}
+              </span>
+            </div>
+            <span>
+              Install{' '}
+              <button
+                type="button"
+                onClick={() => openExternal('https://netbird.io')}
+                className="text-dark-primary underline decoration-dark-primary/40 hover:decoration-dark-primary cursor-pointer"
+              >
+                netbird.io ↗
+              </button>{' '}
+              or{' '}
+              <button
+                type="button"
+                onClick={() => openExternal('https://tailscale.com/download')}
+                className="text-dark-primary underline decoration-dark-primary/40 hover:decoration-dark-primary cursor-pointer"
+              >
+                tailscale.com/download ↗
+              </button>{' '}
+              on PC &amp; phone, sign into the same account, and connect. SideKick auto-switches away from Wi-Fi!
+            </span>
           </div>
         </div>
       </article>
@@ -663,13 +782,34 @@ export function SettingsPage({
               />
               <button
                 type="button"
+                disabled={ollamaStarting}
+                onClick={handleStartOllama}
+                className="px-3.5 py-2 rounded-full bg-status-lan/20 border border-status-lan/45 text-status-lan text-xs font-semibold shrink-0 disabled:opacity-60"
+              >
+                {ollamaStarting ? 'Starting...' : ollamaMsg || 'Start Ollama'}
+              </button>
+              <button
+                type="button"
                 onClick={() => onUpdateSettings({ lan_endpoint: lanEndpoint, lan_model: lanModel })}
-                className="px-4 py-2 rounded-full bg-dark-primary/20 border border-dark-primary/50 text-dark-primary text-xs font-semibold"
+                className="px-4 py-2 rounded-full bg-dark-primary/20 border border-dark-primary/50 text-dark-primary text-xs font-semibold shrink-0"
               >
                 Save
               </button>
             </div>
           </div>
+
+          <label className="flex items-center justify-between rounded-md bg-black/35 border border-white/10 p-3 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium">Hands-Free Wake Word (&ldquo;Hey SideKick&rdquo;)</p>
+              <p className="text-xs text-dark-on-surface-variant">Optional · zero Whisper CPU during silence, opens Spotlight on trigger</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(status?.wake_word_enabled)}
+              onChange={(e) => onUpdateSettings({ wake_word_enabled: e.target.checked })}
+              className="w-4 h-4"
+            />
+          </label>
         </article>
 
         <article className="liquid-glass rounded-xl p-5 flex flex-col gap-4">
@@ -844,6 +984,27 @@ export function SettingsPage({
             className="w-4 h-4"
           />
         </label>
+        <div className="flex items-center justify-between gap-3 rounded-md bg-black/35 border border-white/10 p-3">
+          <div>
+            <p className="text-sm font-medium">Mirror PC Alerts → Phone</p>
+            <p className="text-xs text-dark-on-surface-variant">Forward Windows toasts &amp; automation alerts to your Android notification shade</p>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={handleTestAlertPhone}
+              className="px-3 py-1 rounded-full bg-dark-primary/15 border border-dark-primary/40 text-dark-primary text-[11px] font-semibold"
+            >
+              {testAlertSent ? 'Sent ✓' : 'Test Alert'}
+            </button>
+            <input
+              type="checkbox"
+              checked={status?.mirror_pc_notifications ?? true}
+              onChange={(e) => onUpdateSettings({ mirror_pc_notifications: e.target.checked })}
+              className="w-4 h-4"
+            />
+          </div>
+        </div>
         <div className="flex gap-2">
           <input
             type="text"

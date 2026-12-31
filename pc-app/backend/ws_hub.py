@@ -12,9 +12,44 @@ from .apk_updates import get_latest_apk_info
 from .config import ConfigManager, get_lan_ip
 from .models import AiTier, AutomationRule, ConnectionState, PinnedItem, TimelineEvent, now_ms
 from .pairing import get_remote_vpn_ip
-from .pc_control import execute_pc_control, open_pc_app_or_url
+from .pc_control import (
+    click_pc_mouse,
+    execute_pc_control,
+    get_now_playing,
+    move_pc_mouse,
+    ocr_pc_screen,
+    open_pc_app_or_url,
+    poll_windows_notifications,
+    scroll_pc_mouse,
+)
 from .store import SideKickStore
 from .win_notify import show_windows_toast
+
+_IGNORED_NOTIF_PHRASES = (
+    "chat heads active",
+    "chat head active",
+    "chat bubbles active",
+    "chat bubble active",
+    "bubbles active",
+    "start a conversation",
+    "messenger is displaying over other apps",
+)
+_IGNORED_CONV_COUNT_RE = re.compile(r"^\d+\s+conversations?$", flags=re.IGNORECASE)
+
+
+def _is_ignored_notification(item: dict[str, Any]) -> bool:
+    title = str(item.get("title") or "").strip()
+    text = str(item.get("text") or "").strip()
+    sub = str(item.get("sub_text") or "").strip()
+    pkg = str(item.get("package_name") or "").lower()
+    app = str(item.get("app_name") or "").lower()
+    combined = f"{title} {text} {sub}".lower()
+    if any(p in combined for p in _IGNORED_NOTIF_PHRASES):
+        return True
+    if _IGNORED_CONV_COUNT_RE.fullmatch(text):
+        if "orca" in pkg or "messenger" in app or "chat head" in title.lower() or "bubble" in title.lower():
+            return True
+    return False
 
 _OTP_KEYWORDS = re.compile(
     r"\b(otp|verification|verify|passcode|one[- ]?time|2fa|security code|login code|auth(?:entication)? code|confirm(?:ation)? code|\bcode\b|\bpin\b)\b",
@@ -86,6 +121,8 @@ class WsHub:
             "active_tier": AiTier.LOCAL_RULE.value,
         }
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._last_media_snapshot: dict[str, Any] = {}
+        self._seen_win_notif_ids: set[int] = set()
 
     def _compute_tier_info(self, force: bool = False) -> dict[str, Any]:
         if self.router is not None:
@@ -178,6 +215,8 @@ class WsHub:
             "lan_model": self.config.data.get("lan_model", "llama3.2:3b"),
             "notification_toasts_enabled": bool(self.config.data.get("notification_toasts_enabled", True)),
             "auto_otp_clipboard": bool(self.config.data.get("auto_otp_clipboard", True)),
+            "mirror_pc_notifications": bool(self.config.data.get("mirror_pc_notifications", True)),
+            "wake_word_enabled": bool(self.config.data.get("wake_word_enabled", False)),
             "notification_toast_apps": list(self.config.data.get("notification_toast_apps") or []),
             "notification_count": len(self.active_notifications),
             "active_progress_count": sum(
@@ -256,6 +295,21 @@ class WsHub:
             await self.broadcast_status()
             return False
 
+    async def notify_phone(self, title: str, body: str, app_name: str = "SideKick PC") -> bool:
+        if not bool(self.config.data.get("mirror_pc_notifications", True)):
+            return False
+        if "sidekick" in app_name.lower() and not title:
+            return False
+        return await self.send_to_phone(
+            "pc_notification",
+            {
+                "title": str(title)[:160],
+                "body": str(body)[:500],
+                "app_name": str(app_name)[:80],
+                "ts": now_ms(),
+            },
+        )
+
     async def register_ui(self, ws: WebSocket) -> None:
         await ws.accept()
         self.ui_clients.add(ws)
@@ -279,7 +333,7 @@ class WsHub:
             {
                 "device_name": self.config.data.get("device_name"),
                 "platform": "windows",
-                "version": "1.6.0",
+                "version": "1.7.0",
                 "remote_host": get_remote_vpn_ip() or "",
                 "routing_mode": self.config.data.get("routing_mode", "AUTO"),
                 "dry_run": bool(self.config.data.get("dry_run", False)),
@@ -297,6 +351,12 @@ class WsHub:
             "pinned_sync",
             {"items": [p.model_dump() for p in self.store.list_pinned(limit=50)]},
         )
+        try:
+            media = await asyncio.to_thread(get_now_playing, False)
+            self._last_media_snapshot = media
+            await self.send_to_phone("pc_media_status", media)
+        except Exception:
+            pass
         await self.broadcast_status()
         if self.automations is not None:
             await self.automations.on_phone_connection(True)
@@ -320,6 +380,21 @@ class WsHub:
                     break
                 await self.send_to_phone("ping", {"ts": now_ms()})
                 tick += 1
+                if tick % 2 == 0:
+                    try:
+                        media = await asyncio.to_thread(get_now_playing, True)
+                        if media != self._last_media_snapshot:
+                            self._last_media_snapshot = media
+                            await self.send_to_phone("pc_media_status", media)
+                    except Exception:
+                        pass
+                    if bool(self.config.data.get("mirror_pc_notifications", True)):
+                        try:
+                            win_notifs = await asyncio.to_thread(poll_windows_notifications, self._seen_win_notif_ids)
+                            for wn in win_notifs[:5]:
+                                await self.notify_phone(wn["title"], wn["body"], wn["app_name"])
+                        except Exception:
+                            pass
                 if tick % 6 == 0:
                     tier_info = await asyncio.to_thread(self._compute_tier_info, False)
                     eff = str(tier_info["effective_tier"])
@@ -384,7 +459,7 @@ class WsHub:
             items = payload.get("items") or []
             merged: dict[str, dict[str, Any]] = {}
             for item in items:
-                if isinstance(item, dict) and item.get("key"):
+                if isinstance(item, dict) and item.get("key") and not _is_ignored_notification(item):
                     k = str(item["key"])
                     merged[k] = self._merge_notification(k, item)
             self.active_notifications = merged
@@ -393,7 +468,7 @@ class WsHub:
 
         elif msg_type == "notification_posted":
             key = str(payload.get("key") or "")
-            if key:
+            if key and not _is_ignored_notification(payload):
                 enriched = self._merge_notification(key, payload)
                 self.active_notifications[key] = enriched
                 # Trim to 50 newest notifications.
@@ -432,6 +507,31 @@ class WsHub:
                     )
                 if self.automations is not None:
                     await self.automations.on_notification_posted(enriched)
+
+        elif msg_type == "pc_mouse_move":
+            dx = payload.get("dx", 0)
+            dy = payload.get("dy", 0)
+            try:
+                move_pc_mouse(int(dx), int(dy))
+            except Exception:
+                pass
+
+        elif msg_type == "pc_mouse_click":
+            btn = str(payload.get("button") or "left")
+            dbl = bool(payload.get("double", False))
+            await asyncio.to_thread(click_pc_mouse, btn, dbl)
+
+        elif msg_type == "pc_mouse_scroll":
+            delta = payload.get("delta", 0)
+            try:
+                await asyncio.to_thread(scroll_pc_mouse, int(delta))
+            except Exception:
+                pass
+
+        elif msg_type == "pc_ocr_request":
+            copy_flag = bool(payload.get("copy_to_clipboard", True))
+            res = await asyncio.to_thread(ocr_pc_screen, self.config.data_dir, copy_flag)
+            await self.send_to_phone("pc_ocr_result", res)
 
         elif msg_type == "pc_control":
             cmd = str(payload.get("command") or "")

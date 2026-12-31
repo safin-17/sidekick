@@ -1,12 +1,16 @@
 package com.safin.sidekick.sync
 
 import android.app.KeyguardManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.nsd.NsdManager
@@ -105,7 +109,13 @@ data class SyncUiState(
     val killFeedback: String? = null,
     val feedbackTone: FeedbackTone = FeedbackTone.INFO,
     val latestScreenshotPath: String? = null,
-    val screenshotTimestamp: Long = 0L
+    val screenshotTimestamp: Long = 0L,
+    val nowPlayingTitle: String = "",
+    val nowPlayingArtist: String = "",
+    val nowPlayingApp: String = "",
+    val isMediaPlaying: Boolean = false,
+    val latestOcrText: String? = null,
+    val ocrLoading: Boolean = false
 )
 
 data class QueuedUnlockPlan(
@@ -583,6 +593,41 @@ class LanSyncClient(
                 }
             }
 
+            "pc_media_status" -> {
+                _state.value = _state.value.copy(
+                    nowPlayingTitle = payload["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    nowPlayingArtist = payload["artist"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    nowPlayingApp = payload["app"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    isMediaPlaying = payload["playing"]?.jsonPrimitive?.booleanOrNull ?: false
+                )
+            }
+
+            "pc_ocr_result" -> {
+                val ok = payload["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+                val text = payload["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val err = payload["error"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                _state.value = _state.value.copy(
+                    ocrLoading = false,
+                    latestOcrText = if (ok && text.isNotBlank()) text else null
+                )
+                if (ok && text.isNotBlank()) {
+                    scope.launch(Dispatchers.Main) {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("SideKick OCR", text))
+                    }
+                    showFeedback("OCR text copied (${text.length} chars) ✓", FeedbackTone.SUCCESS)
+                } else {
+                    showFeedback(err.ifBlank { "No text found on PC screen" }, FeedbackTone.INFO)
+                }
+            }
+
+            "pc_notification" -> {
+                val title = payload["title"]?.jsonPrimitive?.contentOrNull ?: "PC Alert"
+                val body = payload["body"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val appName = payload["app_name"]?.jsonPrimitive?.contentOrNull ?: "SideKick PC"
+                postPcMirrorNotification(appName, title, body)
+            }
+
             "timeline_delete" -> {
                 val id = payload["id"]?.jsonPrimitive?.contentOrNull ?: return
                 scope.launch { dao.deleteActivity(id) }
@@ -953,6 +998,75 @@ class LanSyncClient(
             put("app_name", appName)
             put("url", url)
         })
+    }
+
+    fun sendMouseMove(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        sendEnvelope("pc_mouse_move", buildJsonObject {
+            put("dx", dx)
+            put("dy", dy)
+        })
+    }
+
+    fun sendMouseClick(button: String = "left", doubleClick: Boolean = false) {
+        sendEnvelope("pc_mouse_click", buildJsonObject {
+            put("button", button)
+            put("double", doubleClick)
+        })
+    }
+
+    fun sendMouseScroll(delta: Int) {
+        if (delta == 0) return
+        sendEnvelope("pc_mouse_scroll", buildJsonObject {
+            put("delta", delta)
+        })
+    }
+
+    fun requestPcOcr() {
+        _state.value = _state.value.copy(ocrLoading = true)
+        val ok = sendEnvelope("pc_ocr_request", buildJsonObject {
+            put("copy_to_clipboard", true)
+        })
+        if (!ok) {
+            _state.value = _state.value.copy(ocrLoading = false)
+            showFeedback("PC offline — reconnect first", FeedbackTone.ERROR)
+        } else {
+            showFeedback("Reading PC screen...", FeedbackTone.INFO, 3500L)
+        }
+    }
+
+    fun clearPcOcr() {
+        _state.value = _state.value.copy(latestOcrText = null)
+    }
+
+    private fun postPcMirrorNotification(appName: String, title: String, body: String) {
+        val channelId = "sidekick_pc_alerts"
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val existing = nm.getNotificationChannel(channelId)
+            if (existing == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(channelId, "SideKick PC Alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+                        description = "Live Windows notifications and automation alerts from your PC"
+                    }
+                )
+            }
+        }
+        val canPost = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (canPost) {
+            val notif = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(if (appName.isNotBlank() && appName != title) "$appName · $title" else title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+            nm.notify((System.currentTimeMillis() and 0x7FFFFFFF).toInt(), notif)
+        } else {
+            showFeedback("$title: ${body.take(60)}", FeedbackTone.INFO, 3000L)
+        }
     }
 
     fun downloadPcScreenshot(config: PairingConfig) {

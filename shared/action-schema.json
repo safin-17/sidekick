@@ -319,6 +319,16 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["action"],
+          "properties": {
+            "action": { "const": "read_pc_screen" },
+            "copy_to_clipboard": { "type": "boolean", "default": true },
+            "prompt": { "type": "string", "maxLength": 400 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["action", "name", "action_command"],
           "properties": {
             "action": { "const": "create_automation" },

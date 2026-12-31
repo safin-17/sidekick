@@ -3,6 +3,8 @@ package com.safin.sidekick.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,22 +13,33 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddLink
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.LaptopWindows
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -91,6 +104,7 @@ import com.safin.sidekick.ui.theme.TierPillBadge
 import com.safin.sidekick.ui.theme.liquidCrimsonGlass
 import com.safin.sidekick.ui.theme.liquidGlassCard
 import com.safin.sidekick.ui.theme.liquidOrb
+import com.safin.sidekick.ui.theme.liquidSuccessGlass
 import java.io.File
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -118,6 +132,10 @@ fun HomeScreen(
     onKillSwitch: () -> Unit
 ) {
     var noteDialogOpen by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val uiScope = rememberCoroutineScope()
+    var justSent by remember { mutableStateOf(false) }
+    var clipFlashed by remember { mutableStateOf(false) }
 
     val statusColor = when (syncState.connectionState) {
         LanConnectionState.LAN, LanConnectionState.REMOTE -> LiquidTokens.StatusLan
@@ -264,7 +282,10 @@ fun HomeScreen(
                     modifier = Modifier
                         .size(56.dp)
                         .then(if (isListening) Modifier.liquidCrimsonGlass(CircleShape) else Modifier.liquidOrb(CircleShape))
-                        .clickable { onToggleMic() },
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleMic()
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -284,8 +305,42 @@ fun HomeScreen(
                     shape = RoundedCornerShape(18.dp)
                 )
 
-                IconButton(onClick = { if (transcript.isNotBlank()) onSendCommand(transcript.trim()) }) {
-                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send", tint = LiquidTokens.Primary)
+                val canSend = transcript.isNotBlank()
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .then(
+                            when {
+                                justSent -> Modifier.liquidSuccessGlass(CircleShape)
+                                canSend -> Modifier.liquidOrb(CircleShape)
+                                else -> Modifier
+                                    .clip(CircleShape)
+                                    .background(Color(0x28FFFFFF))
+                                    .border(1.dp, Color(0x24FFFFFF), CircleShape)
+                            }
+                        )
+                        .clickable(enabled = canSend) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val toSend = transcript.trim()
+                            justSent = true
+                            onSendCommand(toSend)
+                            uiScope.launch {
+                                delay(1200L)
+                                justSent = false
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (justSent) Icons.Rounded.Check else Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = if (justSent) "Sent" else "Send",
+                        tint = when {
+                            justSent -> LiquidTokens.StatusLan
+                            canSend -> LiquidTokens.OnPrimary
+                            else -> LiquidTokens.OnSurfaceVariant.copy(alpha = 0.5f)
+                        },
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
             if (!voiceError.isNullOrBlank()) {
@@ -298,15 +353,30 @@ fun HomeScreen(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .liquidGlassCard(RoundedCornerShape(20.dp))
-                    .clickable { onPushClipboard() }
+                    .then(
+                        if (clipFlashed) Modifier.liquidSuccessGlass(RoundedCornerShape(20.dp))
+                        else Modifier.liquidGlassCard(RoundedCornerShape(20.dp))
+                    )
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        clipFlashed = true
+                        onPushClipboard()
+                        uiScope.launch {
+                            delay(1100L)
+                            clipFlashed = false
+                        }
+                    }
                     .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Rounded.ContentPasteGo, contentDescription = null, tint = LiquidTokens.Primary)
+                Icon(
+                    if (clipFlashed) Icons.Rounded.Check else Icons.Rounded.ContentPasteGo,
+                    contentDescription = null,
+                    tint = if (clipFlashed) LiquidTokens.StatusLan else LiquidTokens.Primary
+                )
                 Column {
-                    Text("Clipboard Push", color = LiquidTokens.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(if (clipFlashed) "Pushed ✓" else "Clipboard Push", color = LiquidTokens.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Text("PC ↔ Phone", color = LiquidTokens.OnSurfaceVariant, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 }
             }
@@ -315,7 +385,10 @@ fun HomeScreen(
                 modifier = Modifier
                     .weight(1f)
                     .liquidGlassCard(RoundedCornerShape(20.dp))
-                    .clickable { noteDialogOpen = true }
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        noteDialogOpen = true
+                    }
                     .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -355,7 +428,10 @@ fun HomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .liquidCrimsonGlass(CircleShape)
-                    .clickable { onKillSwitch() }
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onKillSwitch()
+                    }
                     .padding(vertical = 10.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
@@ -480,12 +556,27 @@ fun PcRemoteScreen(
     onCaptureScreenshot: () -> Unit,
     onSaveScreenshot: (String) -> Unit,
     onShareScreenshot: (String) -> Unit,
-    onDeleteScreenshot: () -> Unit
+    onDeleteScreenshot: () -> Unit,
+    onMouseMove: (Int, Int) -> Unit,
+    onMouseClick: (String, Boolean) -> Unit,
+    onMouseScroll: (Int) -> Unit,
+    onRequestOcr: () -> Unit,
+    onCopyOcr: (String) -> Unit,
+    onClearOcr: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     var volumeSlider by remember { mutableFloatStateOf(50f) }
     var brightnessSlider by remember { mutableFloatStateOf(70f) }
     var confirmSleep by remember { mutableStateOf(false) }
+
+    val connLabel = when (syncState.connectionState) {
+        LanConnectionState.LAN -> "Connected · LAN"
+        LanConnectionState.REMOTE -> "Connected · Remote"
+        else -> "Offline"
+    }
+    val connColor = if (syncState.connectionState == LanConnectionState.LAN || syncState.connectionState == LanConnectionState.REMOTE) {
+        LiquidTokens.StatusLan
+    } else LiquidTokens.StatusOffline
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Column(
@@ -494,12 +585,51 @@ fun PcRemoteScreen(
         ) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("PC Remote Control", color = LiquidTokens.OnSurface, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    if (syncState.connectionState == LanConnectionState.LAN) "Connected" else "Offline",
-                    color = if (syncState.connectionState == LanConnectionState.LAN) LiquidTokens.StatusLan else LiquidTokens.StatusOffline,
-                    fontFamily = FontFamily.Monospace, fontSize = 11.sp
+                Text(connLabel, color = connColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+            }
+
+            // Live Now Playing Strip
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0x6605080E))
+                    .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = if (syncState.isMediaPlaying) LiquidTokens.Primary else LiquidTokens.OnSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = syncState.nowPlayingTitle.ifBlank { "Nothing playing on PC" },
+                        color = LiquidTokens.OnSurface,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    if (syncState.nowPlayingArtist.isNotBlank() || syncState.nowPlayingApp.isNotBlank()) {
+                        Text(
+                            text = listOf(syncState.nowPlayingArtist, syncState.nowPlayingApp).filter { it.isNotBlank() }.joinToString(" · "),
+                            color = LiquidTokens.OnSurfaceVariant,
+                            fontSize = 10.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (syncState.isMediaPlaying) LiquidTokens.StatusLan else Color(0x44FFFFFF))
                 )
             }
+
             Text("Media Playback", color = LiquidTokens.OnSurfaceVariant, fontSize = 11.sp)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { onPcControl("media_prev", null) }, shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = Color(0x33FFFFFF), contentColor = LiquidTokens.OnSurface), modifier = Modifier.weight(1f)) {
@@ -595,6 +725,98 @@ fun PcRemoteScreen(
             }
         }
 
+        // Interactive Glass Trackpad
+        Column(
+            modifier = Modifier.fillMaxWidth().liquidGlassCard(RoundedCornerShape(26.dp)).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Rounded.TouchApp, contentDescription = null, tint = LiquidTokens.Primary, modifier = Modifier.size(18.dp))
+                Text("Glass Trackpad", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(165.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color(0x8805080E))
+                    .border(1.dp, Color(0x2E7DD3FC), RoundedCornerShape(20.dp))
+                    .pointerInput(Unit) {
+                        var accX = 0f
+                        var accY = 0f
+                        var lastSend = 0L
+                        detectDragGestures(
+                            onDragEnd = {
+                                val ix = accX.toInt()
+                                val iy = accY.toInt()
+                                if (ix != 0 || iy != 0) onMouseMove(ix, iy)
+                                accX = 0f
+                                accY = 0f
+                            }
+                        ) { change, dragAmount ->
+                            change.consume()
+                            accX += dragAmount.x * 1.8f
+                            accY += dragAmount.y * 1.8f
+                            val now = System.currentTimeMillis()
+                            if (now - lastSend >= 28L) {
+                                val ix = accX.toInt()
+                                val iy = accY.toInt()
+                                if (ix != 0 || iy != 0) {
+                                    onMouseMove(ix, iy)
+                                    accX -= ix
+                                    accY -= iy
+                                    lastSend = now
+                                }
+                            }
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onMouseClick("left", false)
+                            },
+                            onDoubleTap = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onMouseClick("left", true)
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "Drag to move · Tap to click · Double-tap",
+                    color = LiquidTokens.OnSurfaceVariant.copy(alpha = 0.55f),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    "Left" to { onMouseClick("left", false) },
+                    "Right" to { onMouseClick("right", false) },
+                    "Scroll ↑" to { onMouseScroll(2) },
+                    "Scroll ↓" to { onMouseScroll(-2) }
+                ).forEach { (label, action) ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(Color(0x33FFFFFF))
+                            .border(1.dp, Color(0x22FFFFFF), CircleShape)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                action()
+                            }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = LiquidTokens.OnSurface, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+
         Column(
             modifier = Modifier.fillMaxWidth().liquidGlassCard(RoundedCornerShape(26.dp)).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -622,14 +844,55 @@ fun PcRemoteScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("Live PC Screenshot", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Button(onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onCaptureScreenshot()
-                }, shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.Primary, contentColor = LiquidTokens.OnPrimary)) {
-                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Capture", fontSize = 12.sp)
+                Text("Screen & OCR", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onRequestOcr()
+                        },
+                        enabled = !syncState.ocrLoading,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x337DD3FC), contentColor = LiquidTokens.Primary)
+                    ) {
+                        Icon(Icons.Rounded.DocumentScanner, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (syncState.ocrLoading) "Reading..." else "OCR", fontSize = 12.sp)
+                    }
+                    Button(onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onCaptureScreenshot()
+                    }, shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.Primary, contentColor = LiquidTokens.OnPrimary)) {
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Capture", fontSize = 12.sp)
+                    }
+                }
+            }
+            syncState.latestOcrText?.let { ocrText ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0x8805080E))
+                        .border(1.dp, Color(0x337DD3FC), RoundedCornerShape(16.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("OCR Text (${ocrText.length} chars)", color = LiquidTokens.Primary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Row {
+                            IconButton(onClick = { onCopyOcr(ocrText) }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = LiquidTokens.Primary, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(onClick = onClearOcr, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Dismiss", tint = LiquidTokens.OnSurfaceVariant, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                    SelectionContainer {
+                        Text(ocrText.take(600), color = LiquidTokens.OnSurface, fontSize = 12.sp, lineHeight = 17.sp)
+                    }
                 }
             }
             val path = syncState.latestScreenshotPath
@@ -965,6 +1228,8 @@ fun SettingsScreen(
     onTestConnections: () -> Unit,
     onSelectMode: (RoutingMode) -> Unit,
     onToggleDryRun: (Boolean) -> Unit,
+    onSaveRemoteHost: (String) -> Unit,
+    onToggleWakeWord: (Boolean) -> Unit,
     canDrawOverlays: Boolean,
     onRequestOverlayPermission: () -> Unit,
     accessibilityEnabled: Boolean,
@@ -981,6 +1246,7 @@ fun SettingsScreen(
     var cloud2Ep by remember(config.cloud2Endpoint) { mutableStateOf(config.cloud2Endpoint) }
     var cloud2Model by remember(config.cloud2Model) { mutableStateOf(config.cloud2Model) }
     var cloud2Key by remember { mutableStateOf("") }
+    var remoteHostInput by remember(config.remoteHost) { mutableStateOf(config.remoteHost) }
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         availableUpdate?.let { UpdateBannerCard(it, updateProgress, updateStatus, onInstallUpdate) }
@@ -1003,6 +1269,38 @@ fun SettingsScreen(
                 Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Scan PC QR Code", fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedTextField(
+                value = remoteHostInput,
+                onValueChange = { remoteHostInput = it },
+                label = { Text("Remote / VPN IP (optional)") },
+                placeholder = { Text("100.x.y.z (NetBird / Tailscale)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                "Away from home Wi-Fi? Install NetBird or Tailscale on both devices; SideKick auto-switches using this 100.x IP.",
+                color = LiquidTokens.OnSurfaceVariant, fontSize = 10.sp
+            )
+            Button(
+                onClick = { onSaveRemoteHost(remoteHostInput) },
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0x337DD3FC), contentColor = LiquidTokens.Primary),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Save Remote IP & Reconnect") }
+        }
+
+        // Hands-Free Wake Word Card
+        Column(
+            modifier = Modifier.fillMaxWidth().liquidGlassCard(RoundedCornerShape(26.dp)).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Hands-Free Wake Word", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Say \"Hey SideKick\" while app is open (off by default).", color = LiquidTokens.OnSurfaceVariant, fontSize = 11.sp)
+                }
+                Switch(checked = config.wakeWordEnabled, onCheckedChange = onToggleWakeWord)
             }
         }
 

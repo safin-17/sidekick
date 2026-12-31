@@ -308,6 +308,10 @@ class AutomationEngine:
         self.store.upsert_event(event)
         await self.hub.broadcast_ui("timeline_upsert", event.model_dump())
         await self.hub.broadcast_ui("toast", {"message": f"Automation ran: {updated.name}"})
+        try:
+            await self.hub.notify_phone(f"Automation: {updated.name}", summary, "SideKick Automation")
+        except Exception:
+            pass
         await self.sync_all()
         return {"ok": True, "rule": updated.model_dump(), "logs": logs}
 

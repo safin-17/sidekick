@@ -222,6 +222,38 @@ private fun SideKickRoot(
         }
     }
 
+    // Optional hands-free wake word ("Hey SideKick") while app is open in foreground
+    LaunchedEffect(config.wakeWordEnabled, hasMic, isListening) {
+        if (config.wakeWordEnabled && hasMic && !isListening) {
+            while (config.wakeWordEnabled && hasMic && !isListening) {
+                kotlinx.coroutines.delay(900L)
+                if (!config.wakeWordEnabled || isListening) break
+                val done = kotlinx.coroutines.CompletableDeferred<String?>()
+                voiceInput.start(
+                    onPartial = {},
+                    onFinal = { spoken -> if (!done.isCompleted) done.complete(spoken) },
+                    onError = { if (!done.isCompleted) done.complete(null) }
+                )
+                val heard = done.await()?.trim().orEmpty()
+                val low = heard.lowercase()
+                val wakePhrases = listOf("hey sidekick", "hey side kick", "sidekick", "side kick")
+                val matched = wakePhrases.firstOrNull { low.contains(it) }
+                if (matched != null) {
+                    val idx = low.indexOf(matched) + matched.length
+                    val remainder = heard.substring(idx).trim().trimStart(',', ':', '.', ' ')
+                    if (remainder.isNotBlank()) {
+                        app.syncClient.showFeedback("Heard wake word ✓", FeedbackTone.SUCCESS, 1200L)
+                        app.syncClient.sendPhoneCommand(remainder, config)
+                    } else {
+                        tab = AppTab.HOME
+                        startListening()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
     LaunchedEffect(openTab) {
         if (openTab != null) {
             onOpenTabConsumed()
@@ -340,7 +372,11 @@ private fun SideKickRoot(
                         onInstallUpdate = installUpdate,
                         onApprovePending = { app.syncClient.approvePending() },
                         onCancelPending = { app.syncClient.cancelPending() },
-                        onSendCommand = { text -> app.syncClient.sendPhoneCommand(text, config) },
+                        onSendCommand = { text ->
+                            transcript = ""
+                            app.syncClient.showFeedback("Command sent ✓", FeedbackTone.SUCCESS, 1300L)
+                            app.syncClient.sendPhoneCommand(text, config)
+                        },
                         onDeleteActivity = { app.syncClient.deleteActivity(it) },
                         onClearActivities = { app.syncClient.clearActivities() },
                         onPushClipboard = {
@@ -386,7 +422,17 @@ private fun SideKickRoot(
                                 app.syncClient.showFeedback("Share failed: ${it.message}", FeedbackTone.ERROR)
                             }
                         },
-                        onDeleteScreenshot = { app.syncClient.deletePcScreenshot() }
+                        onDeleteScreenshot = { app.syncClient.deletePcScreenshot() },
+                        onMouseMove = { dx, dy -> app.syncClient.sendMouseMove(dx, dy) },
+                        onMouseClick = { btn, dbl -> app.syncClient.sendMouseClick(btn, dbl) },
+                        onMouseScroll = { delta -> app.syncClient.sendMouseScroll(delta) },
+                        onRequestOcr = { app.syncClient.requestPcOcr() },
+                        onCopyOcr = { text ->
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("SideKick OCR", text))
+                            app.syncClient.showFeedback("OCR text copied ✓", FeedbackTone.SUCCESS)
+                        },
+                        onClearOcr = { app.syncClient.clearPcOcr() }
                     )
 
                     AppTab.ACTIVITY -> ActivityScreen(
@@ -474,6 +520,25 @@ private fun SideKickRoot(
                         },
                         onSelectMode = { mode -> scope.launch { app.prefs.setRoutingMode(mode) } },
                         onToggleDryRun = { enabled -> scope.launch { app.prefs.setDryRun(enabled) } },
+                        onSaveRemoteHost = { remoteIp ->
+                            scope.launch {
+                                app.prefs.saveRemoteHost(remoteIp)
+                                app.syncClient.reconnectNow()
+                                app.syncClient.showFeedback(
+                                    if (remoteIp.isBlank()) "Remote IP cleared" else "Saved Remote IP ✓",
+                                    FeedbackTone.SUCCESS
+                                )
+                            }
+                        },
+                        onToggleWakeWord = { enabled ->
+                            scope.launch {
+                                app.prefs.setWakeWordEnabled(enabled)
+                                app.syncClient.showFeedback(
+                                    if (enabled) "Wake word enabled" else "Wake word off",
+                                    FeedbackTone.INFO
+                                )
+                            }
+                        },
                         canDrawOverlays = canDrawOverlays,
                         onRequestOverlayPermission = openOverlaySettings,
                         accessibilityEnabled = accessibilityEnabled,
