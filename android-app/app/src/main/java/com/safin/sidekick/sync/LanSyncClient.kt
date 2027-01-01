@@ -23,7 +23,10 @@ import com.safin.sidekick.actions.ActionExecutor
 import com.safin.sidekick.actions.SideKickAccessibilityService
 import com.safin.sidekick.actions.WakeUnlockActivity
 import com.safin.sidekick.ai.AndroidInferenceRouter
+import com.safin.sidekick.ai.PcHealthState
 import com.safin.sidekick.ai.RouterContext
+import com.safin.sidekick.data.CustomRuleEntity
+import com.safin.sidekick.data.QueuedCommandEntity
 import com.safin.sidekick.widgets.AgentDockWidget
 import com.safin.sidekick.widgets.PinnedOutputWidget
 import com.safin.sidekick.data.ActionPlanDto
@@ -114,8 +117,9 @@ data class SyncUiState(
     val nowPlayingArtist: String = "",
     val nowPlayingApp: String = "",
     val isMediaPlaying: Boolean = false,
-    val latestOcrText: String? = null,
-    val ocrLoading: Boolean = false
+    val lastTier: AiTier? = null,
+    val lastLatencyMs: Long = 0L,
+    val pcHealth: PcHealthState? = null
 )
 
 data class QueuedUnlockPlan(
@@ -602,22 +606,38 @@ class LanSyncClient(
                 )
             }
 
-            "pc_ocr_result" -> {
-                val ok = payload["ok"]?.jsonPrimitive?.booleanOrNull ?: false
-                val text = payload["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val err = payload["error"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            "pc_health" -> {
                 _state.value = _state.value.copy(
-                    ocrLoading = false,
-                    latestOcrText = if (ok && text.isNotBlank()) text else null
+                    pcHealth = PcHealthState(
+                        acOnline = payload["ac_online"]?.jsonPrimitive?.booleanOrNull ?: true,
+                        batteryPct = payload["battery_pct"]?.jsonPrimitive?.intOrNull ?: 100,
+                        ramUsedPct = payload["ram_used_pct"]?.jsonPrimitive?.intOrNull ?: 0,
+                        ollamaOnline = payload["ollama_online"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        laptopRecommended = payload["laptop_llm_recommended"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        skipReason = payload["skip_reason"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    )
                 )
-                if (ok && text.isNotBlank()) {
-                    scope.launch(Dispatchers.Main) {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("SideKick OCR", text))
-                    }
-                    showFeedback("OCR text copied (${text.length} chars) ✓", FeedbackTone.SUCCESS)
-                } else {
-                    showFeedback(err.ifBlank { "No text found on PC screen" }, FeedbackTone.INFO)
+            }
+
+            "custom_rules_sync" -> {
+                val arr = payload["items"]?.jsonArray ?: return
+                val items = arr.mapNotNull { el ->
+                    runCatching {
+                        val o = el.jsonObject
+                        CustomRuleEntity(
+                            id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null,
+                            phrase = o["phrase"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null,
+                            normalizedPhrase = o["normalized_phrase"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                            planJson = o["plan_json"]?.toString() ?: "{}",
+                            createdBy = o["created_by"]?.jsonPrimitive?.contentOrNull ?: "pc",
+                            useCount = o["use_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                            createdTs = o["created_ts"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()
+                        )
+                    }.getOrNull()
+                }
+                scope.launch {
+                    dao.clearCustomRules()
+                    if (items.isNotEmpty()) dao.upsertCustomRules(items)
                 }
             }
 
@@ -1002,9 +1022,9 @@ class LanSyncClient(
 
     fun sendMouseMove(dx: Int, dy: Int) {
         if (dx == 0 && dy == 0) return
-        sendEnvelope("pc_mouse_move", buildJsonObject {
-            put("dx", dx)
-            put("dy", dy)
+        sendEnvelope("m", buildJsonObject {
+            put("x", dx)
+            put("y", dy)
         })
     }
 
@@ -1022,21 +1042,53 @@ class LanSyncClient(
         })
     }
 
-    fun requestPcOcr() {
-        _state.value = _state.value.copy(ocrLoading = true)
-        val ok = sendEnvelope("pc_ocr_request", buildJsonObject {
-            put("copy_to_clipboard", true)
-        })
-        if (!ok) {
-            _state.value = _state.value.copy(ocrLoading = false)
-            showFeedback("PC offline — reconnect first", FeedbackTone.ERROR)
-        } else {
-            showFeedback("Reading PC screen...", FeedbackTone.INFO, 3500L)
+    fun pinAsLocalRule(phrase: String, planJson: String) {
+        val norm = phrase.lowercase().replace(Regex("[^a-z0-9\\s]"), "").trim()
+        if (norm.isBlank() || planJson.isBlank()) return
+        val id = UUID.randomUUID().toString()
+        scope.launch {
+            dao.upsertCustomRule(
+                CustomRuleEntity(
+                    id = id,
+                    phrase = phrase.trim(),
+                    normalizedPhrase = norm,
+                    planJson = planJson,
+                    createdBy = "phone",
+                    useCount = 0,
+                    createdTs = System.currentTimeMillis()
+                )
+            )
+            runCatching {
+                val planEl = SideKickJson.parseToJsonElement(planJson)
+                sendEnvelope("custom_rule_pin", buildJsonObject {
+                    put("phrase", phrase.trim())
+                    put("plan_json", planEl)
+                })
+            }
+            showFeedback("Pinned as Local Rule ✓", FeedbackTone.SUCCESS)
         }
     }
 
-    fun clearPcOcr() {
-        _state.value = _state.value.copy(latestOcrText = null)
+    fun deleteCustomRule(id: String) {
+        scope.launch {
+            dao.deleteCustomRule(id)
+            sendEnvelope("custom_rule_delete", buildJsonObject { put("id", id) })
+            showFeedback("Pinned rule removed", FeedbackTone.INFO)
+        }
+    }
+
+    fun retryQueuedCommand(item: QueuedCommandEntity, config: PairingConfig) {
+        scope.launch {
+            dao.updateQueuedStatus(item.id, "retried")
+            sendPhoneCommand(item.transcript, config)
+        }
+    }
+
+    fun cancelQueuedCommand(id: String) {
+        scope.launch {
+            dao.deleteQueuedCommand(id)
+            showFeedback("Queued command removed", FeedbackTone.INFO)
+        }
     }
 
     private fun postPcMirrorNotification(appName: String, title: String, body: String) {
@@ -1131,8 +1183,11 @@ class LanSyncClient(
             return
         }
 
-        // Origin-side Safety Gate: only prompt on phone if NOT already approved on PC.
-        if (plan.requiresConfirmation && !preApproved) {
+        // Origin-side Safety Gate: prompt on phone for sleep_pc or (when toggled) messages.
+        val msgActions = setOf("draft_sms", "send_sms", "draft_whatsapp", "send_app_message", "reply_notification")
+        val hasMsgStep = plan.steps.any { it["action"]?.jsonPrimitive?.contentOrNull in msgActions }
+        val needsConfirm = (plan.requiresConfirmation || (currentConfig.confirmBeforeMessages && hasMsgStep)) && !preApproved
+        if (needsConfirm) {
             _state.value = _state.value.copy(pendingConfirmation = PendingConfirmation(eventId, transcript, tier, plan))
             saveAndSync(eventId, now, source, transcript, "awaiting_confirmation", tier, plan.spokenReply, listOf("Awaiting approval on phone"), planStr, true, false)
             return
@@ -1252,8 +1307,35 @@ class LanSyncClient(
                     planJson = null, requiresConfirmation = false, dryRun = config.dryRun
                 )
             )
-            val routed = AndroidInferenceRouter.route(context, config, transcript, routerCtx)
+            val rules = runCatching { dao.listCustomRulesOnce() }.getOrDefault(emptyList())
+            val routed = AndroidInferenceRouter.route(
+                context = context,
+                config = config,
+                transcript = transcript,
+                routerContext = routerCtx,
+                customRules = rules,
+                pcHealth = _state.value.pcHealth
+            )
             if (!coroutineContext.isActive) return@launch
+            _state.value = _state.value.copy(
+                lastTier = routed.tier,
+                lastLatencyMs = routed.latencyMs
+            )
+            if (routed.tier == AiTier.QUEUED) {
+                val now = System.currentTimeMillis()
+                dao.upsertQueuedCommand(
+                    QueuedCommandEntity(
+                        id = id,
+                        transcript = transcript,
+                        source = "phone",
+                        planJson = null,
+                        status = "queued",
+                        reason = "No AI tier available",
+                        createdTs = now,
+                        expiresTs = now + 15 * 60 * 1000L
+                    )
+                )
+            }
             processPlan(id, transcript, "phone", routed.tier, routed.plan, config.dryRun)
             onResult?.invoke(routed.plan.spokenReply.ifBlank { "Done" })
         }

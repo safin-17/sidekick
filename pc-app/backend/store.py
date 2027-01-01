@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import datetime as dt
 import json
+import re
 import sqlite3
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
-from .models import AutomationRule, PinnedItem, TimelineEvent, now_ms
+from .models import AutomationRule, CustomRule, PinnedItem, QueuedCommand, TimelineEvent, now_ms
+
+
+def _normalize_phrase(text: str) -> str:
+    return re.sub(r"[^a-z0-9\s]", "", (text or "").lower()).strip()
 
 
 class SideKickStore:
@@ -89,6 +96,34 @@ class SideKickStore:
                         last_run_ts INTEGER,
                         run_count INTEGER NOT NULL DEFAULT 0,
                         created_ts INTEGER NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS custom_rules (
+                        id TEXT PRIMARY KEY,
+                        phrase TEXT NOT NULL,
+                        normalized_phrase TEXT NOT NULL UNIQUE,
+                        plan_json TEXT NOT NULL,
+                        created_by TEXT NOT NULL DEFAULT 'pc',
+                        use_count INTEGER NOT NULL DEFAULT 0,
+                        created_ts INTEGER NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS queued_commands (
+                        id TEXT PRIMARY KEY,
+                        transcript TEXT NOT NULL,
+                        source TEXT NOT NULL DEFAULT 'pc',
+                        plan_json TEXT,
+                        status TEXT NOT NULL DEFAULT 'queued',
+                        reason TEXT NOT NULL DEFAULT '',
+                        created_ts INTEGER NOT NULL,
+                        expires_ts INTEGER NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS quota_usage (
+                        day TEXT NOT NULL,
+                        tier TEXT NOT NULL,
+                        count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (day, tier)
                     );
                     """
                 )
@@ -649,6 +684,227 @@ class SideKickStore:
                 conn.close()
         return self._row_to_automation(row) if row else None
 
+    # --- Auto-Promoted Custom Rules ("Pin as Local Rule") ---
+    def _row_to_custom_rule(self, row: sqlite3.Row) -> CustomRule:
+        return CustomRule(
+            id=row["id"],
+            phrase=row["phrase"],
+            normalized_phrase=row["normalized_phrase"],
+            plan_json=json.loads(row["plan_json"] or "{}"),
+            created_by=row["created_by"],
+            use_count=int(row["use_count"] or 0),
+            created_ts=int(row["created_ts"] or 0),
+        )
+
+    def upsert_custom_rule(self, phrase: str, plan_json: dict[str, Any], created_by: str = "pc", rule_id: str | None = None) -> CustomRule:
+        norm = _normalize_phrase(phrase)
+        rid = rule_id or str(uuid.uuid4())
+        ts = now_ms()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO custom_rules (id, phrase, normalized_phrase, plan_json, created_by, use_count, created_ts)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(normalized_phrase) DO UPDATE SET
+                        phrase = excluded.phrase,
+                        plan_json = excluded.plan_json,
+                        created_by = excluded.created_by
+                    """,
+                    (rid, phrase.strip(), norm, json.dumps(plan_json), created_by, ts),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM custom_rules WHERE normalized_phrase = ?", (norm,)).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_custom_rule(row)
+
+    def list_custom_rules(self, limit: int = 100) -> list[CustomRule]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM custom_rules ORDER BY use_count DESC, created_ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [self._row_to_custom_rule(r) for r in rows]
+
+    def find_custom_rule(self, phrase: str) -> CustomRule | None:
+        norm = _normalize_phrase(phrase)
+        if not norm:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM custom_rules WHERE normalized_phrase = ?", (norm,)).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_custom_rule(row) if row else None
+
+    def increment_custom_rule_use(self, rule_id: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("UPDATE custom_rules SET use_count = use_count + 1 WHERE id = ?", (rule_id,))
+                conn.commit()
+            finally:
+                conn.close()
+
+    def delete_custom_rule(self, rule_id: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM custom_rules WHERE id = ?", (rule_id,))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    # --- Offline Queue Manager with TTL ---
+    def _row_to_queued(self, row: sqlite3.Row) -> QueuedCommand:
+        return QueuedCommand(
+            id=row["id"],
+            transcript=row["transcript"],
+            source=row["source"],
+            plan_json=json.loads(row["plan_json"]) if row["plan_json"] else None,
+            status=row["status"],
+            reason=row["reason"],
+            created_ts=int(row["created_ts"] or 0),
+            expires_ts=int(row["expires_ts"] or 0),
+        )
+
+    def add_queued_command(
+        self,
+        transcript: str,
+        source: str = "pc",
+        plan_json: dict[str, Any] | None = None,
+        reason: str = "Phone offline",
+        ttl_minutes: int = 15,
+    ) -> QueuedCommand:
+        ts = now_ms()
+        item = QueuedCommand(
+            transcript=transcript,
+            source=source,
+            plan_json=plan_json,
+            status="queued",
+            reason=reason,
+            created_ts=ts,
+            expires_ts=ts + max(1, ttl_minutes) * 60_000,
+        )
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO queued_commands (id, transcript, source, plan_json, status, reason, created_ts, expires_ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.id,
+                        item.transcript,
+                        item.source,
+                        json.dumps(item.plan_json) if item.plan_json is not None else None,
+                        item.status,
+                        item.reason,
+                        item.created_ts,
+                        item.expires_ts,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return item
+
+    def list_queued_commands(self, limit: int = 50) -> list[QueuedCommand]:
+        now = now_ms()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE queued_commands SET status = 'expired' WHERE status = 'queued' AND expires_ts <= ?",
+                    (now,),
+                )
+                conn.commit()
+                rows = conn.execute(
+                    "SELECT * FROM queued_commands ORDER BY created_ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [self._row_to_queued(r) for r in rows]
+
+    def get_queued_command(self, item_id: str) -> QueuedCommand | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM queued_commands WHERE id = ?", (item_id,)).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_queued(row) if row else None
+
+    def update_queued_status(self, item_id: str, status: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("UPDATE queued_commands SET status = ? WHERE id = ?", (status, item_id))
+                conn.commit()
+            finally:
+                conn.close()
+
+    def delete_queued_command(self, item_id: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM queued_commands WHERE id = ?", (item_id,))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    # --- Daily Free-Tier Quota Meter ---
+    def increment_quota(self, tier: str) -> int:
+        day = dt.date.today().isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO quota_usage (day, tier, count) VALUES (?, ?, 1)
+                    ON CONFLICT(day, tier) DO UPDATE SET count = count + 1
+                    """,
+                    (day, tier),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT count FROM quota_usage WHERE day = ? AND tier = ?",
+                    (day, tier),
+                ).fetchone()
+                return int(row[0]) if row else 1
+            finally:
+                conn.close()
+
+    def get_daily_quota(self) -> dict[str, int]:
+        day = dt.date.today().isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT tier, count FROM quota_usage WHERE day = ?",
+                    (day,),
+                ).fetchall()
+            finally:
+                conn.close()
+        counts = {r["tier"]: int(r["count"]) for r in rows}
+        return {
+            "cloud1_used": counts.get("CLOUD_1", 0),
+            "cloud1_limit": 1000,
+            "cloud2_used": counts.get("CLOUD_2", 0),
+            "cloud2_limit": 1000,
+        }
+
     def find_automation(self, name_or_id: str) -> AutomationRule | None:
         q = name_or_id.strip()
         if not q:
@@ -690,3 +946,224 @@ class SideKickStore:
             finally:
                 conn.close()
         return self._row_to_automation(row) if row else None
+
+    # --- Auto-Promoted Custom Rules ("Pin as Local Rule") ---
+    def _row_to_custom_rule(self, row: sqlite3.Row) -> CustomRule:
+        return CustomRule(
+            id=row["id"],
+            phrase=row["phrase"],
+            normalized_phrase=row["normalized_phrase"],
+            plan_json=json.loads(row["plan_json"] or "{}"),
+            created_by=row["created_by"],
+            use_count=int(row["use_count"] or 0),
+            created_ts=int(row["created_ts"] or 0),
+        )
+
+    def upsert_custom_rule(self, phrase: str, plan_json: dict[str, Any], created_by: str = "pc", rule_id: str | None = None) -> CustomRule:
+        norm = _normalize_phrase(phrase)
+        rid = rule_id or str(uuid.uuid4())
+        ts = now_ms()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO custom_rules (id, phrase, normalized_phrase, plan_json, created_by, use_count, created_ts)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(normalized_phrase) DO UPDATE SET
+                        phrase = excluded.phrase,
+                        plan_json = excluded.plan_json,
+                        created_by = excluded.created_by
+                    """,
+                    (rid, phrase.strip(), norm, json.dumps(plan_json), created_by, ts),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM custom_rules WHERE normalized_phrase = ?", (norm,)).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_custom_rule(row)
+
+    def list_custom_rules(self, limit: int = 100) -> list[CustomRule]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM custom_rules ORDER BY use_count DESC, created_ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [self._row_to_custom_rule(r) for r in rows]
+
+    def find_custom_rule(self, phrase: str) -> CustomRule | None:
+        norm = _normalize_phrase(phrase)
+        if not norm:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM custom_rules WHERE normalized_phrase = ?", (norm,)).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_custom_rule(row) if row else None
+
+    def increment_custom_rule_use(self, rule_id: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("UPDATE custom_rules SET use_count = use_count + 1 WHERE id = ?", (rule_id,))
+                conn.commit()
+            finally:
+                conn.close()
+
+    def delete_custom_rule(self, rule_id: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM custom_rules WHERE id = ?", (rule_id,))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    # --- Offline Queue Manager with TTL ---
+    def _row_to_queued(self, row: sqlite3.Row) -> QueuedCommand:
+        return QueuedCommand(
+            id=row["id"],
+            transcript=row["transcript"],
+            source=row["source"],
+            plan_json=json.loads(row["plan_json"]) if row["plan_json"] else None,
+            status=row["status"],
+            reason=row["reason"],
+            created_ts=int(row["created_ts"] or 0),
+            expires_ts=int(row["expires_ts"] or 0),
+        )
+
+    def add_queued_command(
+        self,
+        transcript: str,
+        source: str = "pc",
+        plan_json: dict[str, Any] | None = None,
+        reason: str = "Phone offline",
+        ttl_minutes: int = 15,
+    ) -> QueuedCommand:
+        ts = now_ms()
+        item = QueuedCommand(
+            transcript=transcript,
+            source=source,
+            plan_json=plan_json,
+            status="queued",
+            reason=reason,
+            created_ts=ts,
+            expires_ts=ts + max(1, ttl_minutes) * 60_000,
+        )
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO queued_commands (id, transcript, source, plan_json, status, reason, created_ts, expires_ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.id,
+                        item.transcript,
+                        item.source,
+                        json.dumps(item.plan_json) if item.plan_json is not None else None,
+                        item.status,
+                        item.reason,
+                        item.created_ts,
+                        item.expires_ts,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return item
+
+    def list_queued_commands(self, limit: int = 50) -> list[QueuedCommand]:
+        now = now_ms()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE queued_commands SET status = 'expired' WHERE status = 'queued' AND expires_ts <= ?",
+                    (now,),
+                )
+                conn.commit()
+                rows = conn.execute(
+                    "SELECT * FROM queued_commands ORDER BY created_ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [self._row_to_queued(r) for r in rows]
+
+    def get_queued_command(self, item_id: str) -> QueuedCommand | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM queued_commands WHERE id = ?", (item_id,)).fetchone()
+            finally:
+                conn.close()
+        return self._row_to_queued(row) if row else None
+
+    def update_queued_status(self, item_id: str, status: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("UPDATE queued_commands SET status = ? WHERE id = ?", (status, item_id))
+                conn.commit()
+            finally:
+                conn.close()
+
+    def delete_queued_command(self, item_id: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM queued_commands WHERE id = ?", (item_id,))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    # --- Daily Free-Tier Quota Meter ---
+    def increment_quota(self, tier: str) -> int:
+        day = dt.date.today().isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO quota_usage (day, tier, count) VALUES (?, ?, 1)
+                    ON CONFLICT(day, tier) DO UPDATE SET count = count + 1
+                    """,
+                    (day, tier),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT count FROM quota_usage WHERE day = ? AND tier = ?",
+                    (day, tier),
+                ).fetchone()
+                return int(row[0]) if row else 1
+            finally:
+                conn.close()
+
+    def get_daily_quota(self) -> dict[str, int]:
+        day = dt.date.today().isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT tier, count FROM quota_usage WHERE day = ?",
+                    (day,),
+                ).fetchall()
+            finally:
+                conn.close()
+        counts = {r["tier"]: int(r["count"]) for r in rows}
+        return {
+            "cloud1_used": counts.get("CLOUD_1", 0),
+            "cloud1_limit": 1000,
+            "cloud2_used": counts.get("CLOUD_2", 0),
+            "cloud2_limit": 1000,
+        }

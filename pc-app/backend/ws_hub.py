@@ -15,9 +15,10 @@ from .pairing import get_remote_vpn_ip
 from .pc_control import (
     click_pc_mouse,
     execute_pc_control,
+    get_active_window_info,
     get_now_playing,
+    get_pc_health_metrics,
     move_pc_mouse,
-    ocr_pc_screen,
     open_pc_app_or_url,
     poll_windows_notifications,
     scroll_pc_mouse,
@@ -182,12 +183,22 @@ class WsHub:
             history_turns.append({"role": "user", "content": t})
             if ev.spoken_reply:
                 history_turns.append({"role": "assistant", "content": ev.spoken_reply})
+        active_window = get_active_window_info()
+        clipboard_preview = ""
+        try:
+            import pyperclip
+
+            clipboard_preview = str(pyperclip.paste() or "").strip()[:300]
+        except Exception:
+            pass
         return {
             "phone_connected": self.phone_ws is not None,
             "phone_locked": self.phone_locked,
             "history": history_turns[-10:],
             "notifications": self.list_notifications()[:8],
             "installed_apps": self.installed_apps[:60],
+            "active_window": active_window,
+            "clipboard_preview": clipboard_preview,
         }
 
     def get_status(self, force_tier_refresh: bool = False) -> dict[str, Any]:
@@ -217,6 +228,7 @@ class WsHub:
             "auto_otp_clipboard": bool(self.config.data.get("auto_otp_clipboard", True)),
             "mirror_pc_notifications": bool(self.config.data.get("mirror_pc_notifications", True)),
             "wake_word_enabled": bool(self.config.data.get("wake_word_enabled", False)),
+            "confirm_before_sending_messages": bool(self.config.data.get("confirm_before_sending_messages", False)),
             "notification_toast_apps": list(self.config.data.get("notification_toast_apps") or []),
             "notification_count": len(self.active_notifications),
             "active_progress_count": sum(
@@ -227,6 +239,10 @@ class WsHub:
             "automation_count": len(self.store.list_automations(limit=200)),
             "secrets": self.config.secrets_status(),
             "active_tier": tier_info["effective_tier"],
+            "last_tier": getattr(self.router, "last_tier", AiTier.LOCAL_RULE.value) if self.router else AiTier.LOCAL_RULE.value,
+            "last_latency_ms": getattr(self.router, "last_latency_ms", 0) if self.router else 0,
+            "quota": self.store.get_daily_quota(),
+            "pc_health": get_pc_health_metrics(),
             "tier_availability": tier_info.get("availability", {}),
             "ollama_models": tier_info.get("ollama_models", []),
             "phone": self.phone_telemetry,
@@ -333,7 +349,7 @@ class WsHub:
             {
                 "device_name": self.config.data.get("device_name"),
                 "platform": "windows",
-                "version": "1.7.0",
+                "version": "1.8.0",
                 "remote_host": get_remote_vpn_ip() or "",
                 "routing_mode": self.config.data.get("routing_mode", "AUTO"),
                 "dry_run": bool(self.config.data.get("dry_run", False)),
@@ -351,6 +367,11 @@ class WsHub:
             "pinned_sync",
             {"items": [p.model_dump() for p in self.store.list_pinned(limit=50)]},
         )
+        await self.send_to_phone(
+            "custom_rules_sync",
+            {"items": [r.model_dump() for r in self.store.list_custom_rules(limit=100)]},
+        )
+        await self.send_to_phone("pc_health", get_pc_health_metrics())
         try:
             media = await asyncio.to_thread(get_now_playing, False)
             self._last_media_snapshot = media
@@ -380,7 +401,9 @@ class WsHub:
                     break
                 await self.send_to_phone("ping", {"ts": now_ms()})
                 tick += 1
-                if tick % 2 == 0:
+                if tick % 3 == 0:
+                    await self.send_to_phone("pc_health", get_pc_health_metrics())
+                if tick % 4 == 0:
                     try:
                         media = await asyncio.to_thread(get_now_playing, True)
                         if media != self._last_media_snapshot:
@@ -508,9 +531,9 @@ class WsHub:
                 if self.automations is not None:
                     await self.automations.on_notification_posted(enriched)
 
-        elif msg_type == "pc_mouse_move":
-            dx = payload.get("dx", 0)
-            dy = payload.get("dy", 0)
+        elif msg_type in ("pc_mouse_move", "m"):
+            dx = payload.get("dx", payload.get("x", 0))
+            dy = payload.get("dy", payload.get("y", 0))
             try:
                 move_pc_mouse(int(dx), int(dy))
             except Exception:
@@ -519,19 +542,30 @@ class WsHub:
         elif msg_type == "pc_mouse_click":
             btn = str(payload.get("button") or "left")
             dbl = bool(payload.get("double", False))
-            await asyncio.to_thread(click_pc_mouse, btn, dbl)
+            click_pc_mouse(btn, dbl)
 
         elif msg_type == "pc_mouse_scroll":
             delta = payload.get("delta", 0)
             try:
-                await asyncio.to_thread(scroll_pc_mouse, int(delta))
+                scroll_pc_mouse(int(delta))
             except Exception:
                 pass
 
-        elif msg_type == "pc_ocr_request":
-            copy_flag = bool(payload.get("copy_to_clipboard", True))
-            res = await asyncio.to_thread(ocr_pc_screen, self.config.data_dir, copy_flag)
-            await self.send_to_phone("pc_ocr_result", res)
+        elif msg_type == "custom_rule_pin":
+            phrase = str(payload.get("phrase") or "").strip()
+            plan_json = payload.get("plan_json")
+            if phrase and isinstance(plan_json, dict):
+                self.store.upsert_custom_rule(phrase, plan_json, created_by="phone")
+                items = [r.model_dump() for r in self.store.list_custom_rules(limit=100)]
+                await self.broadcast_ui("custom_rules_sync", {"items": items})
+                await self.send_to_phone("custom_rules_sync", {"items": items})
+
+        elif msg_type == "custom_rule_delete":
+            rid = str(payload.get("id") or "")
+            if rid and self.store.delete_custom_rule(rid):
+                items = [r.model_dump() for r in self.store.list_custom_rules(limit=100)]
+                await self.broadcast_ui("custom_rules_sync", {"items": items})
+                await self.send_to_phone("custom_rules_sync", {"items": items})
 
         elif msg_type == "pc_control":
             cmd = str(payload.get("command") or "")

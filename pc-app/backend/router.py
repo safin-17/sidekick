@@ -14,6 +14,12 @@ import httpx
 from .config import ConfigManager
 from .models import AiTier, RoutingMode, validate_action_plan
 from .ollama_helper import ensure_ollama_running
+from .pc_control import get_pc_health_metrics
+
+_AMBIGUOUS_REF_RE = re.compile(
+    r"\b(him|her|them|it|that|this|instead|change it|same one|again)\b",
+    flags=re.IGNORECASE,
+)
 
 SYSTEM_PROMPT = """You are SideKick, a context-aware personal voice assistant planner controlling a user's Android phone and Windows PC.
 Understand natural language, English, Banglish (Bengali in Latin script), typos, pronouns ("him", "her", "that", "it"), and follow-ups ("make it 8:30 instead") using the conversation history and live device context below.
@@ -43,7 +49,6 @@ Allowed action objects:
 - {"action": "screen_task", "app_name": "<optional app>", "goal": "<natural language on-screen goal>"}
 - {"action": "pc_control", "command": "media_play_pause|media_next|media_prev|volume_up|volume_down|mute|unmute|set_volume|brightness_up|brightness_down|set_brightness|lock_pc|sleep_pc|screen_off|screenshot", "value": 0-100}
 - {"action": "open_pc_app", "app_name": "<optional app>", "url": "<optional url>"}
-- {"action": "read_pc_screen", "copy_to_clipboard": true, "prompt": "<optional question about screen text>"}
 - {"action": "create_automation", "name": "...", "target": "pc|phone|both", "trigger_type": "schedule_daily|delay_minutes|interval_minutes|battery_below|battery_above|charging_started|notification_match|phone_connected|phone_disconnected|manual", "trigger_config": {...}, "action_command": "<natural language command to run>"}
 - {"action": "run_automation", "name_or_id": "..."}
 - {"action": "manage_automation", "op": "enable|disable|delete|list", "name_or_id": "..."}
@@ -125,6 +130,12 @@ def _build_system_prompt(context: dict[str, Any] | None = None) -> str:
         apps = context.get("installed_apps") or []
         if apps:
             lines.append("Installed Phone Apps: " + ", ".join(str(a) for a in apps[:60]))
+        win = context.get("active_window")
+        if isinstance(win, dict) and (win.get("title") or win.get("process")):
+            lines.append(f"Active PC Window: {win.get('process', '')} — {win.get('title', '')}")
+        clip = str(context.get("clipboard_preview") or "").strip()
+        if clip:
+            lines.append(f"Current PC Clipboard: {clip[:300]}")
     return "\n".join(lines)
 
 _ROOT_KEYS = {
@@ -154,7 +165,6 @@ _STEP_ALLOWED_KEYS: dict[str, set[str]] = {
     "screen_task": {"action", "app_name", "goal"},
     "pc_control": {"action", "command", "value"},
     "open_pc_app": {"action", "app_name", "url"},
-    "read_pc_screen": {"action", "copy_to_clipboard", "prompt"},
     "create_automation": {"action", "name", "target", "trigger_type", "trigger_config", "action_command", "action_steps"},
     "run_automation": {"action", "name_or_id"},
     "manage_automation": {"action", "op", "name_or_id"},
@@ -289,10 +299,6 @@ def _sanitize_step(raw_step: Any, spoken_reply: str) -> dict[str, Any] | None:
             step["url"] = str(step["url"]).strip()[:1000]
         if not step.get("app_name") and not step.get("url"):
             return None
-    elif action == "read_pc_screen":
-        step["copy_to_clipboard"] = bool(step.get("copy_to_clipboard", True))
-        if "prompt" in step:
-            step["prompt"] = str(step["prompt"]).strip()[:400]
     elif action == "create_automation":
         name = str(step.get("name") or "").strip()[:120]
         action_cmd = str(step.get("action_command") or "").strip()[:400]
@@ -746,21 +752,6 @@ def parse_local_rule(transcript: str) -> dict[str, Any] | None:
             "steps": [{"action": "clipboard_write", "text": content, "target": "both"}],
         }
 
-    # Voice-activated Screen OCR
-    if re.search(
-        r"\b(?:read|ocr|scan|extract|copy(?:\s+the)?\s+text(?:\s+on|\s+from)?)\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|desktop)?\s*screen\b",
-        lower,
-    ):
-        return {
-            "schema_version": "1.0",
-            "plan_id": pid,
-            "ai_tier": AiTier.LOCAL_RULE.value,
-            "spoken_reply": "Reading text from your PC screen...",
-            "requires_confirmation": False,
-            "confidence": 0.95,
-            "steps": [{"action": "read_pc_screen", "copy_to_clipboard": True}],
-        }
-
     return None
 
 
@@ -768,12 +759,15 @@ class InferenceRouter:
     _PROBE_TTL_S = 15.0
     _COOLDOWN_S = 60.0
 
-    def __init__(self, config: ConfigManager) -> None:
+    def __init__(self, config: ConfigManager, store: Any | None = None) -> None:
         self.config = config
+        self.store = store
         self._lock = threading.Lock()
         self._tier_cooldowns: dict[str, float] = {}
         self._cached_status: dict[str, Any] | None = None
         self._cached_at: float = 0.0
+        self.last_tier: str = AiTier.LOCAL_RULE.value
+        self.last_latency_ms: int = 0
 
     def invalidate_cache(self) -> None:
         with self._lock:
@@ -918,6 +912,8 @@ class InferenceRouter:
                 "messages": messages,
                 "temperature": 0.1,
             }
+            if tier == AiTier.LAPTOP.value and ("127.0.0.1" in url or "localhost" in url):
+                body["keep_alive"] = "15m"
             if use_response_format:
                 body["response_format"] = {"type": "json_object"}
             resp = httpx.post(url, headers=headers, json=body, timeout=timeout_s)
@@ -1022,12 +1018,38 @@ class InferenceRouter:
         cancel_event: threading.Event | None = None,
         context: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], str, list[str]]:
-        """LLM-first context-aware router. Returns (validated_plan, ai_tier, trace_notes)."""
+        """Confidence-gated, latency-budgeted 6-tier router. Returns (validated_plan, ai_tier, trace_notes)."""
+        t_start = time.monotonic()
+        plan, tier, trace = self._route_inner(transcript, cancel_event, context)
+        self.last_tier = tier
+        self.last_latency_ms = max(1, int((time.monotonic() - t_start) * 1000))
+        return plan, tier, trace
+
+    def _route_inner(
+        self,
+        transcript: str,
+        cancel_event: threading.Event | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], str, list[str]]:
         mode = str(self.config.data.get("routing_mode") or RoutingMode.AUTO.value)
         trace: list[str] = []
 
         if cancel_event is not None and cancel_event.is_set():
             return self._aborted_plan(trace)
+
+        # 0a. Auto-Promoted Rule Cache ("Pin as Local Rule") — instant <5ms hit
+        if self.store is not None:
+            try:
+                pinned_rule = self.store.find_custom_rule(transcript)
+                if pinned_rule is not None and isinstance(pinned_rule.plan_json, dict):
+                    sanitized = _sanitize_plan(pinned_rule.plan_json, AiTier.LOCAL_RULE.value)
+                    ok, _ = validate_action_plan(sanitized)
+                    if ok:
+                        self.store.increment_custom_rule_use(pinned_rule.id)
+                        trace.append("Pinned Local Rule matched (<5ms)")
+                        return sanitized, AiTier.LOCAL_RULE.value, trace
+            except Exception:
+                pass
 
         # Strict offline-rules-only mode skips all LLMs.
         if mode == RoutingMode.OFFLINE_RULES_ONLY.value:
@@ -1046,47 +1068,65 @@ class InferenceRouter:
             }
             return fallback, AiTier.QUEUED.value, ["No Tier 0 rule matched"]
 
-        # Tier 1: Home Laptop LAN LLM (Ollama / LM Studio)
+        # 0b. Confidence-Gated Tier 0 Local Rule in AUTO mode (<5ms if high-confidence & unambiguous)
+        if mode == RoutingMode.AUTO.value:
+            local_fast = parse_local_rule(transcript)
+            if local_fast is not None:
+                ambiguous = bool(_AMBIGUOUS_REF_RE.search(transcript))
+                conf = float(local_fast.get("confidence", 0.0))
+                if conf >= 0.85 and not ambiguous:
+                    trace.append(f"Tier 0 Local Rule fast-path (conf={conf:.2f})")
+                    return local_fast, AiTier.LOCAL_RULE.value, trace
+                trace.append("Tier 0 escalated (ambiguous/contextual)")
+
+        # Tier 1: Home Laptop LAN LLM (Ollama / LM Studio) — aggressive latency budget (1.2s probe / 6.0s gen)
         if mode in (RoutingMode.AUTO.value, RoutingMode.LAPTOP_ONLY.value):
             if cancel_event is not None and cancel_event.is_set():
                 return self._aborted_plan(trace)
-            ep = str(self.config.data.get("lan_endpoint") or "http://127.0.0.1:11434/v1").rstrip("/")
-            configured_model = str(self.config.data.get("lan_model") or "llama3.2:3b")
-            online, models, probe_err = self._probe_ollama_models(ep, timeout_s=1.2)
-            if not online:
-                if os.environ.get("SIDEKICK_DATA_DIR") is None and ("127.0.0.1:11434" in ep or "localhost:11434" in ep):
-                    threading.Thread(target=ensure_ollama_running, kwargs={"wait_s": 0.0}, daemon=True).start()
-                self._set_cooldown(AiTier.LAPTOP.value, 20.0)
-                trace.append(f"Tier 1 Laptop skipped (unreachable: {probe_err})")
-            elif not models:
-                self._set_cooldown(AiTier.LAPTOP.value, 20.0)
-                trace.append("Tier 1 Laptop skipped (no Ollama models pulled yet)")
-            else:
-                chosen_model = self._pick_ollama_model(configured_model, models)
-                try:
-                    plan, err = self._call_openai_compat(
-                        ep,
-                        chosen_model,
-                        transcript,
-                        None,
-                        AiTier.LAPTOP.value,
-                        timeout_s=20.0,
-                        cancel_event=cancel_event,
-                        context=context,
-                    )
-                    if err == "cancelled":
-                        return self._aborted_plan(trace)
-                    if plan is not None:
-                        self._clear_cooldown(AiTier.LAPTOP.value)
-                        trace.append(f"Tier 1 Laptop ({chosen_model}) succeeded")
-                        return plan, AiTier.LAPTOP.value, trace
-                    self._set_cooldown(AiTier.LAPTOP.value, 30.0)
-                    trace.append(f"Tier 1 Laptop failed ({err})")
-                except Exception as exc:
+            skip_for_battery = False
+            if os.environ.get("SIDEKICK_DATA_DIR") is None:
+                health = get_pc_health_metrics()
+                if health.get("skip_reason") == "battery":
+                    skip_for_battery = True
+                    trace.append(f"Tier 1 Laptop skipped (low battery {health.get('battery_pct')}%)")
+            if not skip_for_battery:
+                ep = str(self.config.data.get("lan_endpoint") or "http://127.0.0.1:11434/v1").rstrip("/")
+                configured_model = str(self.config.data.get("lan_model") or "llama3.2:3b")
+                online, models, probe_err = self._probe_ollama_models(ep, timeout_s=1.2)
+                if not online:
+                    if os.environ.get("SIDEKICK_DATA_DIR") is None and ("127.0.0.1:11434" in ep or "localhost:11434" in ep):
+                        threading.Thread(target=ensure_ollama_running, kwargs={"wait_s": 0.0}, daemon=True).start()
                     self._set_cooldown(AiTier.LAPTOP.value, 20.0)
-                    trace.append(f"Tier 1 Laptop error ({exc.__class__.__name__})")
+                    trace.append(f"Tier 1 Laptop skipped (unreachable: {probe_err})")
+                elif not models:
+                    self._set_cooldown(AiTier.LAPTOP.value, 20.0)
+                    trace.append("Tier 1 Laptop skipped (no Ollama models pulled yet)")
+                else:
+                    chosen_model = self._pick_ollama_model(configured_model, models)
+                    try:
+                        plan, err = self._call_openai_compat(
+                            ep,
+                            chosen_model,
+                            transcript,
+                            None,
+                            AiTier.LAPTOP.value,
+                            timeout_s=6.0,
+                            cancel_event=cancel_event,
+                            context=context,
+                        )
+                        if err == "cancelled":
+                            return self._aborted_plan(trace)
+                        if plan is not None:
+                            self._clear_cooldown(AiTier.LAPTOP.value)
+                            trace.append(f"Tier 1 Laptop ({chosen_model}) succeeded")
+                            return plan, AiTier.LAPTOP.value, trace
+                        self._set_cooldown(AiTier.LAPTOP.value, 30.0)
+                        trace.append(f"Tier 1 Laptop failed ({err})")
+                    except Exception as exc:
+                        self._set_cooldown(AiTier.LAPTOP.value, 20.0)
+                        trace.append(f"Tier 1 Laptop error ({exc.__class__.__name__})")
 
-        # Tier 2: Primary Free Cloud (Gemini)
+        # Tier 2: Primary Free Cloud (Gemini) — 5.5s latency budget + quota tracking
         if mode in (RoutingMode.AUTO.value, RoutingMode.CLOUD_ONLY.value):
             if cancel_event is not None and cancel_event.is_set():
                 return self._aborted_plan(trace)
@@ -1098,6 +1138,8 @@ class InferenceRouter:
                     return self._aborted_plan(trace)
                 if plan is not None:
                     self._clear_cooldown(AiTier.CLOUD_1.value)
+                    if self.store is not None:
+                        self.store.increment_quota(AiTier.CLOUD_1.value)
                     trace.append(f"Tier 2 Cloud 1 ({used_model}) succeeded")
                     return plan, AiTier.CLOUD_1.value, trace
                 if err and err != "key not set":
@@ -1107,7 +1149,7 @@ class InferenceRouter:
                 self._set_cooldown(AiTier.CLOUD_1.value, 45.0)
                 trace.append(f"Tier 2 Cloud 1 error ({exc.__class__.__name__})")
 
-        # Tier 3: Secondary Free Cloud (Groq / OpenRouter / Cerebras)
+        # Tier 3: Secondary Free Cloud (Groq / OpenRouter / Cerebras) — 5.5s latency budget + quota tracking
         if mode in (RoutingMode.AUTO.value, RoutingMode.CLOUD_ONLY.value):
             if cancel_event is not None and cancel_event.is_set():
                 return self._aborted_plan(trace)
@@ -1122,7 +1164,7 @@ class InferenceRouter:
                         transcript,
                         c2_key,
                         AiTier.CLOUD_2.value,
-                        timeout_s=15.0,
+                        timeout_s=5.5,
                         cancel_event=cancel_event,
                         context=context,
                     )
@@ -1130,6 +1172,8 @@ class InferenceRouter:
                         return self._aborted_plan(trace)
                     if plan is not None:
                         self._clear_cooldown(AiTier.CLOUD_2.value)
+                        if self.store is not None:
+                            self.store.increment_quota(AiTier.CLOUD_2.value)
                         trace.append(f"Tier 3 Cloud 2 ({c2_model}) succeeded")
                         return plan, AiTier.CLOUD_2.value, trace
                     self._set_cooldown(AiTier.CLOUD_2.value, 45.0)

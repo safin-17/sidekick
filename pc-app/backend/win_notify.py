@@ -7,6 +7,8 @@ import threading
 import time
 import xml.sax.saxutils as xml_escape
 
+from .win_subproc import hidden_subprocess_kwargs
+
 _LAST_TOAST_TS = 0.0
 _LOCK = threading.Lock()
 _MIN_GAP_S = 1.5
@@ -45,12 +47,11 @@ try {{
 
     def _run() -> None:
         try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.Popen(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
+                **hidden_subprocess_kwargs(),
             )
         except Exception:
             pass

@@ -3,6 +3,7 @@ package com.safin.sidekick.ai
 import android.content.Context
 import com.safin.sidekick.data.ActionPlanDto
 import com.safin.sidekick.data.AiTier
+import com.safin.sidekick.data.CustomRuleEntity
 import com.safin.sidekick.data.PairingConfig
 import com.safin.sidekick.data.RoutingMode
 import com.safin.sidekick.data.SideKickJson
@@ -32,7 +33,17 @@ import java.util.concurrent.TimeUnit
 data class RoutedResult(
     val plan: ActionPlanDto,
     val tier: AiTier,
-    val trace: List<String>
+    val trace: List<String>,
+    val latencyMs: Long = 0L
+)
+
+data class PcHealthState(
+    val acOnline: Boolean = true,
+    val batteryPct: Int = 100,
+    val ramUsedPct: Int = 0,
+    val ollamaOnline: Boolean = false,
+    val laptopRecommended: Boolean = false,
+    val skipReason: String = ""
 )
 
 data class RouterContext(
@@ -57,15 +68,20 @@ object AndroidInferenceRouter {
         .connectTimeout(1500, TimeUnit.MILLISECONDS)
         .readTimeout(1500, TimeUnit.MILLISECONDS)
         .build()
-    private val llmClient = OkHttpClient.Builder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+    private val laptopClient = OkHttpClient.Builder()
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(6000, TimeUnit.MILLISECONDS)
         .build()
+    private val llmClient = OkHttpClient.Builder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(5500, TimeUnit.MILLISECONDS)
+        .build()
+    private val ambiguousRefRegex = Regex("\\b(him|her|them|it|that|this|instead|change it|same one|again)\\b", RegexOption.IGNORE_CASE)
 
     private const val COMPACT_SYSTEM_PROMPT =
         "You are SideKick, a context-aware personal voice assistant. Understand English, Banglish, typos, pronouns, and follow-ups using the history & live context. " +
             "Return ONLY valid JSON: {\"schema_version\":\"1.0\",\"plan_id\":\"p1\",\"spoken_reply\":\"...\",\"requires_confirmation\":false,\"confidence\":0.9,\"steps\":[{\"action\":\"answer_only\",\"text\":\"...\"}]}. " +
-            "Actions: open_app(app_name), create_alarm(hour,minute,label), create_timer(duration_seconds,label), create_reminder(title), find_contact(query), draft_sms(recipient_query,body), draft_whatsapp(recipient_query,body), send_app_message(app_name,recipient,message,auto_send), reply_notification(notification_key,app_name,sender,message), in_app_search(app_name,query,play_first), phone_control(command,value), pc_control(command,value), open_pc_app(app_name,url), read_pc_screen(copy_to_clipboard,prompt), create_automation(name,target,trigger_type,trigger_config,action_command), run_automation(name_or_id), manage_automation(op,name_or_id), screen_task(app_name,goal), clipboard_write(text), update_widget(title,body), answer_only(text). " +
+            "Actions: open_app(app_name), create_alarm(hour,minute,label), create_timer(duration_seconds,label), create_reminder(title), find_contact(query), draft_sms(recipient_query,body), draft_whatsapp(recipient_query,body), send_app_message(app_name,recipient,message,auto_send), reply_notification(notification_key,app_name,sender,message), in_app_search(app_name,query,play_first), phone_control(command,value), pc_control(command,value), open_pc_app(app_name,url), create_automation(name,target,trigger_type,trigger_config,action_command), run_automation(name_or_id), manage_automation(op,name_or_id), screen_task(app_name,goal), clipboard_write(text), update_widget(title,body), answer_only(text). " +
             "Set requires_confirmation=true ONLY for pc_control command=sleep_pc; false for all messages, automations, and other actions. Use create_automation for triggers like schedule_daily({time:\"23:00\"}), delay_minutes({minutes:30}), interval_minutes({minutes:30}), battery_below({percent:20}), battery_above({percent:90}), charging_started, notification_match({app:\"WhatsApp\",contains:\"...\"}), phone_connected, phone_disconnected, manual. Use pc_control (media_play_pause|media_next|media_prev|volume_up|volume_down|mute|unmute|set_volume|brightness_up|brightness_down|set_brightness|lock_pc|sleep_pc|screen_off|screenshot) and open_pc_app to control the Windows PC. Prefer reply_notification (works while locked!) when a matching replyable notification exists."
 
     private const val SCREEN_AGENT_PROMPT =
@@ -110,6 +126,7 @@ object AndroidInferenceRouter {
 
     fun cancelInFlight() {
         runCatching { llmClient.dispatcher.cancelAll() }
+        runCatching { laptopClient.dispatcher.cancelAll() }
         runCatching { fastClient.dispatcher.cancelAll() }
     }
 
@@ -531,6 +548,8 @@ object AndroidInferenceRouter {
         val bodyJson = buildJsonObject {
             put("model", model)
             put("temperature", 0.1)
+            put("response_format", buildJsonObject { put("type", "json_object") })
+            if (tier == AiTier.LAPTOP) put("keep_alive", "15m")
             put("messages", buildJsonArray {
                 add(buildJsonObject { put("role", "system"); put("content", buildSystemPrompt(routerContext)) })
                 routerContext?.history?.takeLast(10)?.forEach { (role, content) ->
@@ -544,7 +563,8 @@ object AndroidInferenceRouter {
         val req = Request.Builder().url(url).post(bodyJson.toString().toRequestBody(jsonType)).apply {
             if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey")
         }.build()
-        llmClient.newCall(req).execute().use { resp ->
+        val client = if (tier == AiTier.LAPTOP) laptopClient else llmClient
+        client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use null
             val root = SideKickJson.parseToJsonElement(resp.body?.string() ?: return@use null).jsonObject
             val content = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
@@ -656,41 +676,74 @@ object AndroidInferenceRouter {
         context: Context,
         config: PairingConfig,
         transcript: String,
-        routerContext: RouterContext? = null
+        routerContext: RouterContext? = null,
+        customRules: List<CustomRuleEntity> = emptyList(),
+        pcHealth: PcHealthState? = null
     ): RoutedResult =
         withContext(Dispatchers.IO) {
+            val tStart = System.currentTimeMillis()
             val trace = mutableListOf<String>()
             val mode = config.routingMode
+
+            fun done(plan: ActionPlanDto, tier: AiTier): RoutedResult =
+                RoutedResult(plan, tier, trace, (System.currentTimeMillis() - tStart).coerceAtLeast(1L))
+
+            // 0a. Auto-Promoted Rule Cache ("Pin as Local Rule") — instant <5ms
+            val norm = transcript.lowercase(Locale.US).replace(Regex("[^a-z0-9\\s]"), "").trim()
+            if (norm.isNotBlank()) {
+                customRules.firstOrNull { it.normalizedPhrase == norm }?.let { pinned ->
+                    parsePlan(pinned.planJson, AiTier.LOCAL_RULE)?.let {
+                        trace += "Pinned Local Rule matched (<5ms)"
+                        return@withContext done(it, AiTier.LOCAL_RULE)
+                    }
+                }
+            }
 
             if (mode == RoutingMode.OFFLINE_RULES_ONLY) {
                 parseLocalRule(transcript)?.let {
                     trace += "Local Rule matched"
-                    return@withContext RoutedResult(it, AiTier.LOCAL_RULE, trace)
+                    return@withContext done(it, AiTier.LOCAL_RULE)
                 }
                 return@withContext queued(transcript, listOf("Offline Rules Only — no rule matched"))
             }
 
-            if (mode == RoutingMode.AUTO || mode == RoutingMode.LAPTOP_ONLY) {
-                val ep = config.effectiveOllamaEndpoint
-                val (online, models) = probeOllamaModels(ep)
-                if (online && models.isNotEmpty()) {
-                    val chosen = if (models.contains(config.ollamaModel)) config.ollamaModel else models.first()
-                    callOpenAiCompat(ep, chosen, transcript, null, AiTier.LAPTOP, routerContext)?.let {
-                        trace += "Laptop Ollama ($chosen) responded"
-                        return@withContext RoutedResult(it, AiTier.LAPTOP, trace)
+            // 0b. Confidence-Gated Tier 0 fast-path (<5ms when clear & unambiguous)
+            if (mode == RoutingMode.AUTO) {
+                parseLocalRule(transcript)?.let { local ->
+                    val ambiguous = ambiguousRefRegex.containsMatchIn(transcript)
+                    if (local.confidence >= 0.85 && !ambiguous) {
+                        trace += "Local Rule fast-path (conf=${local.confidence})"
+                        return@withContext done(local, AiTier.LOCAL_RULE)
                     }
-                    trace += "Laptop Ollama returned invalid JSON"
-                } else if (online) {
-                    trace += "Laptop Ollama online, no models pulled yet"
+                    trace += "Local Rule escalated (ambiguous/contextual)"
+                }
+            }
+
+            if (mode == RoutingMode.AUTO || mode == RoutingMode.LAPTOP_ONLY) {
+                if (pcHealth != null && !pcHealth.laptopRecommended && pcHealth.skipReason == "battery") {
+                    trace += "Laptop skipped (low battery ${pcHealth.batteryPct}%)"
                 } else {
-                    trace += "Laptop Ollama unreachable"
+                    val ep = config.effectiveOllamaEndpoint
+                    val (online, models) = probeOllamaModels(ep)
+                    if (online && models.isNotEmpty()) {
+                        val chosen = if (models.contains(config.ollamaModel)) config.ollamaModel else models.first()
+                        callOpenAiCompat(ep, chosen, transcript, null, AiTier.LAPTOP, routerContext)?.let {
+                            trace += "Laptop Ollama ($chosen) responded"
+                            return@withContext done(it, AiTier.LAPTOP)
+                        }
+                        trace += "Laptop Ollama timed out / invalid JSON"
+                    } else if (online) {
+                        trace += "Laptop Ollama online, no models pulled yet"
+                    } else {
+                        trace += "Laptop Ollama unreachable"
+                    }
                 }
             }
 
             if (mode == RoutingMode.AUTO || mode == RoutingMode.CLOUD_ONLY) {
                 callGemini(config, transcript, routerContext)?.let {
                     trace += "Cloud 1 Gemini responded"
-                    return@withContext RoutedResult(it, AiTier.CLOUD_1, trace)
+                    return@withContext done(it, AiTier.CLOUD_1)
                 }
                 trace += if (config.geminiApiKey.isBlank()) "Cloud 1 key not set" else "Cloud 1 unavailable/429"
 
@@ -704,7 +757,7 @@ object AndroidInferenceRouter {
                         routerContext
                     )?.let {
                         trace += "Cloud 2 responded"
-                        return@withContext RoutedResult(it, AiTier.CLOUD_2, trace)
+                        return@withContext done(it, AiTier.CLOUD_2)
                     }
                     trace += "Cloud 2 unavailable/429"
                 } else {
@@ -721,8 +774,11 @@ object AndroidInferenceRouter {
                     )
                     if (!raw.isNullOrBlank()) {
                         parsePlan(raw, AiTier.PHONE_LOCAL_AI)?.let {
-                            trace += "Phone Local AI responded"
-                            return@withContext RoutedResult(it, AiTier.PHONE_LOCAL_AI, trace)
+                            if (it.confidence >= 0.7) {
+                                trace += "Phone Local AI responded"
+                                return@withContext done(it, AiTier.PHONE_LOCAL_AI)
+                            }
+                            trace += "Phone Local AI low confidence (${it.confidence})"
                         }
                         trace += "Phone Local AI returned invalid JSON"
                     }
@@ -735,7 +791,7 @@ object AndroidInferenceRouter {
             if (mode == RoutingMode.AUTO) {
                 parseLocalRule(transcript)?.let {
                     trace += "Offline fallback: Local Rule matched"
-                    return@withContext RoutedResult(it, AiTier.LOCAL_RULE, trace)
+                    return@withContext done(it, AiTier.LOCAL_RULE)
                 }
             }
 

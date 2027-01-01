@@ -4,11 +4,13 @@ import type {
   AutomationTarget,
   AutomationTriggerType,
   ClipboardItem,
+  CustomRule,
   DiagnosticCheck,
   FileTransferItem,
   PhoneNotification,
   PinnedItem,
   QrPairingData,
+  QueuedCommand,
   RoutingMode,
   SideKickStatus,
   TimelineEvent,
@@ -19,6 +21,8 @@ export function useSideKick() {
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
   const [pinned, setPinned] = useState<PinnedItem[]>([]);
   const [automations, setAutomations] = useState<AutomationRule[]>([]);
+  const [customRules, setCustomRules] = useState<CustomRule[]>([]);
+  const [queuedCommands, setQueuedCommands] = useState<QueuedCommand[]>([]);
   const [fileTransfers, setFileTransfers] = useState<FileTransferItem[]>([]);
   const [notifications, setNotifications] = useState<PhoneNotification[]>([]);
   const [clipboardItems, setClipboardItems] = useState<ClipboardItem[]>([]);
@@ -48,7 +52,7 @@ export function useSideKick() {
 
   const fetchInitial = useCallback(async () => {
     try {
-      const [statusRes, timeRes, pinnedRes, qrRes, notifRes, autoRes, filesRes] = await Promise.all([
+      const [statusRes, timeRes, pinnedRes, qrRes, notifRes, autoRes, filesRes, rulesRes, queueRes] = await Promise.all([
         fetch('/api/status'),
         fetch('/api/timeline'),
         fetch('/api/pinned'),
@@ -56,6 +60,8 @@ export function useSideKick() {
         fetch('/api/notifications'),
         fetch('/api/automations'),
         fetch('/api/files'),
+        fetch('/api/rules'),
+        fetch('/api/queue'),
       ]);
       if (statusRes.ok) setStatus(await statusRes.json());
       if (timeRes.ok) {
@@ -78,6 +84,14 @@ export function useSideKick() {
       if (filesRes.ok) {
         const data = await filesRes.json();
         setFileTransfers(data.items ?? []);
+      }
+      if (rulesRes.ok) {
+        const data = await rulesRes.json();
+        setCustomRules(data.items ?? []);
+      }
+      if (queueRes.ok) {
+        const data = await queueRes.json();
+        setQueuedCommands(data.items ?? []);
       }
     } catch {
       showToast('Backend unreachable — waiting for SideKick server...');
@@ -123,6 +137,10 @@ export function useSideKick() {
             setNotifications((frame.payload?.items ?? []) as PhoneNotification[]);
           } else if (frame.type === 'automations_sync') {
             setAutomations((frame.payload?.items ?? []) as AutomationRule[]);
+          } else if (frame.type === 'custom_rules_sync') {
+            setCustomRules((frame.payload?.items ?? []) as CustomRule[]);
+          } else if (frame.type === 'queue_sync') {
+            setQueuedCommands((frame.payload?.items ?? []) as QueuedCommand[]);
           } else if (frame.type === 'pinned_sync') {
             setPinned((frame.payload?.items ?? []) as PinnedItem[]);
           } else if (frame.type === 'files_sync') {
@@ -547,11 +565,54 @@ export function useSideKick() {
     [showToast],
   );
 
+  const pinAsLocalRule = useCallback(
+    async (phrase: string, planJson: Record<string, unknown>): Promise<boolean> => {
+      const res = await fetch('/api/rules/pin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phrase, plan_json: planJson, created_by: 'pc' }),
+      });
+      if (res.ok) {
+        showToast('Pinned as instant Local Rule ✓');
+        return true;
+      }
+      showToast('Could not pin rule');
+      return false;
+    },
+    [showToast],
+  );
+
+  const deleteCustomRule = useCallback(
+    async (id: string) => {
+      const res = await fetch(`/api/rules/${id}`, { method: 'DELETE' });
+      if (res.ok) showToast('Pinned rule removed');
+    },
+    [showToast],
+  );
+
+  const retryQueuedCommand = useCallback(
+    async (id: string) => {
+      const res = await fetch(`/api/queue/${id}/retry`, { method: 'POST' });
+      if (res.ok) showToast('Retried queued command');
+    },
+    [showToast],
+  );
+
+  const cancelQueuedCommand = useCallback(
+    async (id: string) => {
+      const res = await fetch(`/api/queue/${id}`, { method: 'DELETE' });
+      if (res.ok) showToast('Queued command removed');
+    },
+    [showToast],
+  );
+
   return {
     status,
     timeline,
     pinned,
     automations,
+    customRules,
+    queuedCommands,
     fileTransfers,
     notifications,
     clipboardItems,
@@ -571,6 +632,10 @@ export function useSideKick() {
     sendFilesToPhone,
     openTransfersFolder,
     deleteFileTransfer,
+    pinAsLocalRule,
+    deleteCustomRule,
+    retryQueuedCommand,
+    cancelQueuedCommand,
     sendQuickNote,
     deletePinned,
     createAutomation,

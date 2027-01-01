@@ -33,7 +33,7 @@ from .models import (
     OpenPcAppRequest,
     PcControlRequest,
     PcNotifyPhoneRequest,
-    PcOcrRequest,
+    PinRuleRequest,
     PinnedItem,
     QuickNoteRequest,
     SecretsUpdateRequest,
@@ -47,9 +47,10 @@ from .pairing import generate_qr_response
 from .pc_control import (
     capture_screenshot_bytes,
     execute_pc_control,
+    get_active_window_info,
     get_now_playing,
     get_pc_brightness,
-    ocr_pc_screen,
+    get_pc_health_metrics,
     open_pc_app_or_url,
 )
 from .router import InferenceRouter, run_diagnostics
@@ -99,7 +100,7 @@ def _build_m1_preview_plan(transcript: str, ai_tier: str) -> dict[str, Any]:
 def create_app(data_dir: Path | None = None) -> FastAPI:
     config = ConfigManager(data_dir=data_dir)
     store = SideKickStore(config.get_db_path())
-    router = InferenceRouter(config=config)
+    router = InferenceRouter(config=config, store=store)
     hub = WsHub(config=config, store=store, router=router)
     automations = AutomationEngine(config=config, store=store, hub=hub, router=router)
     hub.automations = automations
@@ -116,7 +117,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         finally:
             await automations.stop()
 
-    app = FastAPI(title="SideKick Companion API", version="1.7.0", lifespan=lifespan)
+    app = FastAPI(title="SideKick Companion API", version="1.8.0", lifespan=lifespan)
     app.state.config = config
     app.state.store = store
     app.state.hub = hub
@@ -220,7 +221,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "service": "sidekick-pc", "version": "1.7.0"}
+        return {"ok": True, "service": "sidekick-pc", "version": "1.8.0"}
+
+    @app.get("/api/pc/health-metrics")
+    async def api_pc_health_metrics() -> dict[str, Any]:
+        return {**get_pc_health_metrics(), "active_window": get_active_window_info()}
 
     @app.post("/api/ollama/start")
     async def api_ollama_start() -> dict[str, Any]:
@@ -228,11 +233,6 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         router.invalidate_cache()
         await hub.broadcast_tier_status(force=True)
         return res
-
-    @app.post("/api/pc/ocr")
-    async def api_pc_ocr(req: PcOcrRequest | None = None) -> dict[str, Any]:
-        copy_flag = True if req is None else bool(req.copy_to_clipboard)
-        return await asyncio.to_thread(ocr_pc_screen, config.data_dir, copy_flag)
 
     @app.get("/api/pc/now-playing")
     async def api_pc_now_playing() -> dict[str, Any]:
@@ -242,6 +242,74 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     async def api_pc_notify_phone(req: PcNotifyPhoneRequest) -> dict[str, Any]:
         delivered = await hub.notify_phone(req.title, req.body, req.app_name)
         return {"ok": True, "delivered": delivered}
+
+    @app.post("/api/voice/wake-check")
+    async def api_voice_wake_check(
+        file: UploadFile = File(...),
+        _token: str = Depends(require_phone_token),
+    ) -> dict[str, Any]:
+        raw = await file.read()
+        return await asyncio.to_thread(recorder.check_wake_wav, raw)
+
+    @app.get("/api/rules")
+    async def api_list_custom_rules() -> dict[str, Any]:
+        return {"items": [r.model_dump() for r in store.list_custom_rules(limit=100)]}
+
+    @app.post("/api/rules/pin")
+    async def api_pin_custom_rule(req: PinRuleRequest) -> dict[str, Any]:
+        rule = store.upsert_custom_rule(req.phrase, req.plan_json, created_by=req.created_by)
+        items = [r.model_dump() for r in store.list_custom_rules(limit=100)]
+        await hub.broadcast_ui("custom_rules_sync", {"items": items})
+        await hub.send_to_phone("custom_rules_sync", {"items": items})
+        return {"ok": True, "item": rule.model_dump()}
+
+    @app.delete("/api/rules/{rule_id}")
+    async def api_delete_custom_rule(rule_id: str) -> dict[str, Any]:
+        deleted = store.delete_custom_rule(rule_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Rule not found")
+        items = [r.model_dump() for r in store.list_custom_rules(limit=100)]
+        await hub.broadcast_ui("custom_rules_sync", {"items": items})
+        await hub.send_to_phone("custom_rules_sync", {"items": items})
+        return {"ok": True, "id": rule_id}
+
+    @app.get("/api/queue")
+    async def api_list_queue() -> dict[str, Any]:
+        return {"items": [q.model_dump() for q in store.list_queued_commands(limit=50)]}
+
+    @app.post("/api/queue/{item_id}/retry")
+    async def api_retry_queued(item_id: str) -> dict[str, Any]:
+        q = store.get_queued_command(item_id)
+        if q is None:
+            raise HTTPException(status_code=404, detail="Queued command not found")
+        store.update_queued_status(item_id, "retried")
+        items = [it.model_dump() for it in store.list_queued_commands(limit=50)]
+        await hub.broadcast_ui("queue_sync", {"items": items})
+        if q.plan_json is not None and hub.phone_ws is not None:
+            dispatched = await hub.send_to_phone(
+                "command_dispatch",
+                {
+                    "event_id": str(uuid.uuid4()),
+                    "transcript": q.transcript,
+                    "source": q.source,
+                    "dry_run": False,
+                    "approved": True,
+                    "ai_tier": AiTier.LOCAL_RULE.value,
+                    "plan": q.plan_json,
+                },
+            )
+            return {"ok": True, "dispatched_to_phone": dispatched}
+        res = await submit_command(CommandRequest(transcript=q.transcript, source=q.source))
+        return res
+
+    @app.delete("/api/queue/{item_id}")
+    async def api_delete_queued(item_id: str) -> dict[str, Any]:
+        deleted = store.delete_queued_command(item_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Queued command not found")
+        items = [it.model_dump() for it in store.list_queued_commands(limit=50)]
+        await hub.broadcast_ui("queue_sync", {"items": items})
+        return {"ok": True, "id": item_id}
 
     @app.post("/api/desktop/show")
     async def desktop_show() -> dict[str, Any]:
@@ -417,8 +485,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         pc_steps = [
             s
             for s in steps_list
-            if isinstance(s, dict) and s.get("action") in ("pc_control", "open_pc_app", "read_pc_screen")
+            if isinstance(s, dict) and s.get("action") in ("pc_control", "open_pc_app")
         ]
+        msg_actions = {"draft_sms", "send_sms", "draft_whatsapp", "send_app_message", "reply_notification"}
+        confirm_msgs = bool(config.data.get("confirm_before_sending_messages", False))
+        has_msg_step = any(isinstance(s, dict) and s.get("action") in msg_actions for s in steps_list)
+        if confirm_msgs and has_msg_step:
+            plan["requires_confirmation"] = True
         needs_origin_confirm = (not dry_run) and bool(plan.get("requires_confirmation")) and (req.source == "pc")
 
         steps_status = [
@@ -442,18 +515,6 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                         execute_pc_control, str(s.get("command") or ""), s.get("value"), config.data_dir
                     )
                     steps_status.append({"label": str(res.get("detail") or "Executed on PC"), "state": "done", "ts": now_ms()})
-                elif s.get("action") == "read_pc_screen":
-                    copy_flag = bool(s.get("copy_to_clipboard", True))
-                    res = await asyncio.to_thread(ocr_pc_screen, config.data_dir, copy_flag)
-                    ocr_txt = str(res.get("text") or "").strip()
-                    if ocr_txt:
-                        preview = ocr_txt[:220] + ("…" if len(ocr_txt) > 220 else "")
-                        plan["spoken_reply"] = preview
-                        if copy_flag and hub.phone_ws is not None:
-                            await hub.send_to_phone("clipboard_push", {"text": ocr_txt, "source_device": "pc-ocr"})
-                    else:
-                        plan["spoken_reply"] = str(res.get("detail") or res.get("error") or "No text found on screen.")
-                    steps_status.append({"label": str(res.get("detail") or res.get("error") or "OCR complete"), "state": "done", "ts": now_ms()})
                 else:
                     res = await asyncio.to_thread(
                         open_pc_app_or_url, str(s.get("app_name") or ""), str(s.get("url") or "")
@@ -506,6 +567,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     "plan": plan,
                 },
             )
+            if not dispatched and hub.phone_ws is None and status_str in ("pending", "queued"):
+                store.add_queued_command(
+                    transcript=event.transcript,
+                    source=event.source,
+                    plan_json=plan,
+                    reason="Phone offline",
+                    ttl_minutes=15,
+                )
+                await hub.broadcast_ui("queue_sync", {"items": [it.model_dump() for it in store.list_queued_commands(limit=50)]})
 
         return {
             "ok": True,
@@ -978,7 +1048,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             {
                 "device_name": config.data.get("device_name"),
                 "platform": "windows",
-                "version": "1.7.0",
+                "version": "1.8.0",
                 "routing_mode": config.data.get("routing_mode"),
                 "dry_run": bool(config.data.get("dry_run", False)),
             },

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .store import SideKickStore
+from .win_subproc import hidden_subprocess_kwargs
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -247,15 +248,14 @@ class ClipboardHistoryManager:
         if sys.platform != "win32" or os.environ.get("SIDEKICK_DATA_DIR") is not None:
             return 0
         try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WINRT_HISTORY_PS],
+                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _WINRT_HISTORY_PS],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=3.5,
-                creationflags=creationflags,
+                **hidden_subprocess_kwargs(),
             )
             raw = (proc.stdout or "").strip()
             if not raw:

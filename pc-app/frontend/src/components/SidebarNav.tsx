@@ -41,7 +41,7 @@ export function SidebarNav({
                 SideKick
               </p>
               <p className="font-mono text-[10px] text-dark-on-surface-variant truncate">
-                v1.7.0 · {phoneConnected ? `LAN ${latencyMs ?? 14}ms` : remoteHost ? 'VPN Ready' : 'Waiting'}
+                v1.8.0 · {phoneConnected ? `LAN ${latencyMs ?? 14}ms` : remoteHost ? 'VPN Ready' : 'Waiting'}
               </p>
             </div>
           </div>

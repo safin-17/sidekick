@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { CheckCircle2, ShieldAlert, Clock, OctagonX, RotateCcw, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
+import { CheckCircle2, ShieldAlert, Clock, OctagonX, RotateCcw, ChevronDown, ChevronUp, Trash2, Pin } from 'lucide-react';
 import { TIER_META, type TimelineEvent } from '../types';
 
 interface ActivityTimelineProps {
   events: TimelineEvent[];
   onRetry?: (transcript: string) => void;
+  onPinRule?: (transcript: string, planJson: Record<string, unknown>) => Promise<boolean> | void;
   onDelete?: (id: string) => void;
   onClearAll?: () => void;
   onApprove?: (id: string) => void;
@@ -19,6 +20,7 @@ function formatTime(ts: number): string {
 export function ActivityTimeline({
   events,
   onRetry,
+  onPinRule,
   onDelete,
   onClearAll,
   onApprove,
@@ -26,6 +28,7 @@ export function ActivityTimeline({
   compact = false,
 }: ActivityTimelineProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [pinnedIds, setPinnedIds] = useState<Record<string, boolean>>({});
   const shown = compact ? events.slice(0, 12) : events;
 
   return (
@@ -161,6 +164,28 @@ export function ActivityTimeline({
                       JSON Plan
                     </button>
                   )}
+                  {onPinRule &&
+                    evt.plan_json &&
+                    evt.status === 'completed' &&
+                    evt.ai_tier !== 'LOCAL_RULE' &&
+                    evt.ai_tier !== 'QUEUED' && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!evt.plan_json) return;
+                          await onPinRule(evt.transcript, evt.plan_json);
+                          setPinnedIds((prev) => ({ ...prev, [evt.id]: true }));
+                        }}
+                        className={`inline-flex items-center gap-1 transition-colors ${
+                          pinnedIds[evt.id]
+                            ? 'text-status-lan font-semibold'
+                            : 'text-tier-phone-local hover:underline'
+                        }`}
+                      >
+                        <Pin className="w-3 h-3" />
+                        {pinnedIds[evt.id] ? 'Pinned ✓' : 'Pin as Local Rule'}
+                      </button>
+                    )}
                   {onRetry && (
                     <button
                       type="button"

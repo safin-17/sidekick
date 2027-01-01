@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
-import { Trash2, Plus, Link2, StickyNote, CheckCircle2, XCircle, Sparkles, RefreshCw, Download, Play, Zap } from 'lucide-react';
+import { Trash2, Plus, Link2, StickyNote, CheckCircle2, XCircle, Sparkles, RefreshCw, Download, Play, Zap, Pin, Clock } from 'lucide-react';
 import {
   TIER_META,
   type AutomationRule,
   type AutomationTarget,
   type AutomationTriggerType,
+  type CustomRule,
   type DiagnosticCheck,
   type PinnedItem,
+  type QueuedCommand,
   type RoutingMode,
   type SideKickStatus,
   type TimelineEvent,
@@ -15,14 +17,22 @@ import { ActivityTimeline } from '../components/ActivityTimeline';
 
 export function ActivityPage({
   events,
+  queuedCommands = [],
   onRetry,
+  onPinRule,
+  onRetryQueued,
+  onCancelQueued,
   onDelete,
   onClearAll,
   onApprove,
   onCancel,
 }: {
   events: TimelineEvent[];
+  queuedCommands?: QueuedCommand[];
   onRetry: (transcript: string) => void;
+  onPinRule?: (transcript: string, planJson: Record<string, unknown>) => Promise<boolean> | void;
+  onRetryQueued?: (id: string) => void;
+  onCancelQueued?: (id: string) => void;
   onDelete: (id: string) => void;
   onClearAll: () => void;
   onApprove?: (id: string) => void;
@@ -35,6 +45,7 @@ export function ActivityPage({
       e.spoken_reply.toLowerCase().includes(query.toLowerCase()) ||
       e.ai_tier.toLowerCase().includes(query.toLowerCase()),
   );
+  const activeQueue = queuedCommands.filter((q) => q.status === 'queued' || q.status === 'expired');
 
   return (
     <div className="flex flex-col gap-5">
@@ -54,9 +65,59 @@ export function ActivityPage({
         />
       </div>
 
+      {activeQueue.length > 0 && (
+        <article className="liquid-glass rounded-xl p-4 border border-tier-queued/35 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold flex items-center gap-2 text-tier-queued">
+              <Clock className="w-4 h-4" />
+              Queue Manager ({activeQueue.length})
+            </h2>
+            <span className="font-mono text-[10px] text-dark-on-surface-variant">15-min TTL auto-expire</span>
+          </div>
+          {activeQueue.map((q) => {
+            const minsLeft = Math.max(0, Math.ceil((q.expires_ts - Date.now()) / 60000));
+            const expired = q.status === 'expired' || minsLeft === 0;
+            return (
+              <div
+                key={q.id}
+                className="rounded-md bg-black/35 border border-white/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-dark-on-surface truncate">{q.transcript}</p>
+                  <p className="font-mono text-[10px] text-dark-on-surface-variant">
+                    {expired ? 'Expired (TTL elapsed)' : `Expires in ~${minsLeft} min`} · {q.reason}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onRetryQueued && (
+                    <button
+                      type="button"
+                      onClick={() => onRetryQueued(q.id)}
+                      className="px-3 py-1 rounded-full bg-dark-primary/20 border border-dark-primary/45 text-dark-primary text-[11px] font-semibold"
+                    >
+                      Retry Now
+                    </button>
+                  )}
+                  {onCancelQueued && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelQueued(q.id)}
+                      className="px-3 py-1 rounded-full bg-white/10 border border-white/15 text-dark-on-surface-variant text-[11px] font-semibold hover:text-red-300"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </article>
+      )}
+
       <ActivityTimeline
         events={filtered}
         onRetry={onRetry}
+        onPinRule={onPinRule}
         onDelete={onDelete}
         onClearAll={onClearAll}
         onApprove={onApprove}
@@ -105,8 +166,10 @@ function describeTrigger(rule: AutomationRule): string {
 export function WidgetsRulesPage({
   pinned,
   automations,
+  customRules = [],
   onOpenNote,
   onDeletePinned,
+  onDeleteCustomRule,
   onCreateAutomation,
   onToggleAutomation,
   onDeleteAutomation,
@@ -114,8 +177,10 @@ export function WidgetsRulesPage({
 }: {
   pinned: PinnedItem[];
   automations: AutomationRule[];
+  customRules?: CustomRule[];
   onOpenNote: () => void;
   onDeletePinned: (id: string) => void;
+  onDeleteCustomRule?: (id: string) => void;
   onCreateAutomation: (payload: {
     name: string;
     target: AutomationTarget;
@@ -410,6 +475,44 @@ export function WidgetsRulesPage({
           ))}
         </article>
       </div>
+
+      <article className="liquid-glass rounded-xl p-5 flex flex-col gap-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold flex items-center gap-2">
+            <Pin className="w-4 h-4 text-tier-phone-local" />
+            Pinned Local Rules ({customRules.length})
+          </h2>
+          <span className="font-mono text-[10px] text-dark-on-surface-variant">Auto-promoted · &lt;5ms, zero tokens</span>
+        </div>
+        {customRules.length === 0 ? (
+          <p className="text-xs text-dark-on-surface-variant">
+            Click <strong>Pin as Local Rule</strong> on any completed LLM command in the Activity Timeline to make it execute instantly offline.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {customRules.map((r) => (
+              <div key={r.id} className="rounded-md bg-black/35 border border-white/10 px-3 py-2 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-dark-on-surface truncate">&ldquo;{r.phrase}&rdquo;</p>
+                  <p className="font-mono text-[10px] text-dark-on-surface-variant">
+                    Hits: {r.use_count} · From {r.created_by}
+                  </p>
+                </div>
+                {onDeleteCustomRule && (
+                  <button
+                    type="button"
+                    aria-label="Delete pinned rule"
+                    onClick={() => onDeleteCustomRule(r.id)}
+                    className="p-1.5 rounded-full text-dark-on-surface-variant hover:text-red-400 hover:bg-red-500/10"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </article>
     </div>
   );
 }
@@ -468,6 +571,7 @@ export function SettingsPage({
       auto_otp_clipboard: boolean;
       mirror_pc_notifications: boolean;
       wake_word_enabled: boolean;
+      confirm_before_sending_messages: boolean;
       notification_toast_apps: string[];
     }>,
   ) => void;
@@ -807,6 +911,18 @@ export function SettingsPage({
               type="checkbox"
               checked={Boolean(status?.wake_word_enabled)}
               onChange={(e) => onUpdateSettings({ wake_word_enabled: e.target.checked })}
+              className="w-4 h-4"
+            />
+          </label>
+          <label className="flex items-center justify-between rounded-md bg-black/35 border border-white/10 p-3 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium">Confirm Before Sending Messages</p>
+              <p className="text-xs text-dark-on-surface-variant">Optional Red Safety Gate before SMS/WhatsApp/Messenger actions</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(status?.confirm_before_sending_messages)}
+              onChange={(e) => onUpdateSettings({ confirm_before_sending_messages: e.target.checked })}
               className="w-4 h-4"
             />
           </label>

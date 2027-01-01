@@ -442,6 +442,47 @@ class VoiceRecorder:
     def stop_wake_word(self) -> None:
         self._wake_running = False
 
+    def check_wake_wav(self, wav_bytes: bytes) -> dict[str, Any]:
+        """Silently verify a short 16kHz PCM WAV from Android AudioRecord for 'hey sidekick'."""
+        if not wav_bytes:
+            return {"ok": False, "matched": False, "command": "", "transcript": ""}
+        try:
+            import numpy as np
+
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                raw = wf.readframes(wf.getnframes())
+                if not raw:
+                    return {"ok": True, "matched": False, "command": "", "transcript": ""}
+                audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if audio.size < int(self.SAMPLE_RATE * 0.35):
+                return {"ok": True, "matched": False, "command": "", "transcript": ""}
+            peak = float(np.max(np.abs(audio)))
+            if 0.005 < peak < 0.5:
+                audio = np.clip(audio * (0.85 / peak), -1.0, 1.0).astype(np.float32)
+            model = self._load_whisper()
+            segments, _ = model.transcribe(
+                audio,
+                beam_size=1,
+                vad_filter=True,
+                condition_on_previous_text=False,
+                initial_prompt="Hey SideKick, SideKick",
+            )
+            heard = " ".join(s.text.strip() for s in segments if s.text.strip()).strip()
+            low = heard.lower()
+            for phrase in ("hey sidekick", "hey side kick", "sidekick", "side kick"):
+                if phrase in low:
+                    idx = low.index(phrase) + len(phrase)
+                    remainder = heard[idx:].strip(" ,.:;!?")
+                    return {
+                        "ok": True,
+                        "matched": True,
+                        "command": remainder,
+                        "transcript": heard,
+                    }
+            return {"ok": True, "matched": False, "command": "", "transcript": heard}
+        except Exception as exc:
+            return {"ok": False, "matched": False, "command": "", "transcript": "", "error": str(exc)}
+
     def _wake_loop(self) -> None:
         import numpy as np
         import sounddevice as sd

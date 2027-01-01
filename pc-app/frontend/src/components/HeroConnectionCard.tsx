@@ -79,6 +79,30 @@ export function HeroConnectionCard({ status, qr, onOpenQr }: HeroConnectionCardP
             </span>
           </div>
 
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-dark-on-surface-variant">
+            {status?.last_tier && (
+              <span className="px-2 py-0.5 rounded-full bg-black/35 border border-white/10 tabular-nums">
+                Last: {(TIER_META[status.last_tier] ?? TIER_META.LOCAL_RULE).badge}
+                {status.last_latency_ms ? ` · ${status.last_latency_ms}ms` : ''}
+              </span>
+            )}
+            {status?.quota && (
+              <>
+                <span className="px-2 py-0.5 rounded-full bg-tier-cloud-one/10 border border-tier-cloud-one/25 text-tier-cloud-one tabular-nums">
+                  C1: {Math.max(0, status.quota.cloud1_limit - status.quota.cloud1_used)}/{status.quota.cloud1_limit}
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-tier-cloud-two/10 border border-tier-cloud-two/25 text-tier-cloud-two tabular-nums">
+                  C2: {Math.max(0, status.quota.cloud2_limit - status.quota.cloud2_used)}/{status.quota.cloud2_limit}
+                </span>
+              </>
+            )}
+            {status?.pc_health && (
+              <span className="px-2 py-0.5 rounded-full bg-black/35 border border-white/10 tabular-nums">
+                PC: {status.pc_health.ac_online ? 'AC' : `${status.pc_health.battery_pct}%`} · RAM {status.pc_health.ram_used_pct}%
+              </span>
+            )}
+          </div>
+
           <div className="flex flex-col gap-0.5">
             <h1 className="font-display text-2xl font-semibold tracking-tight text-dark-on-surface">
               {phoneName}

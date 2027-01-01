@@ -124,6 +124,7 @@ class ConfigManager:
             "auto_otp_clipboard": True,
             "mirror_pc_notifications": True,
             "wake_word_enabled": False,
+            "confirm_before_sending_messages": False,
             "notification_toast_apps": [
                 "Messenger",
                 "WhatsApp",
@@ -191,6 +192,7 @@ class ConfigManager:
             "auto_otp_clipboard",
             "mirror_pc_notifications",
             "wake_word_enabled",
+            "confirm_before_sending_messages",
         }
         for key, value in updates.items():
             if key in allowed and value is not None:

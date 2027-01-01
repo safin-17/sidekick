@@ -90,6 +90,10 @@ def test_bidirectional_lan_sync_telemetry_and_utilities(client: TestClient) -> N
         assert auto_sync["type"] == "automations_sync"
         pin_sync = phone_ws.receive_json()
         assert pin_sync["type"] == "pinned_sync"
+        rules_sync = phone_ws.receive_json()
+        assert rules_sync["type"] == "custom_rules_sync"
+        health_sync = phone_ws.receive_json()
+        assert health_sync["type"] == "pc_health"
         media_sync = phone_ws.receive_json()
         assert media_sync["type"] == "pc_media_status"
 
@@ -123,6 +127,8 @@ def test_bidirectional_lan_sync_telemetry_and_utilities(client: TestClient) -> N
         assert cmd_res.json()["awaiting_pc_approval"] is False
         assert cmd_res.json()["dispatched_to_phone"] is True
         dispatched = phone_ws.receive_json()
+        while dispatched["type"] == "ping":
+            dispatched = phone_ws.receive_json()
         assert dispatched["type"] == "command_dispatch"
         assert dispatched["payload"]["approved"] is True
         assert dispatched["payload"]["transcript"] == "Find Rafi on my phone and text him I'll be late"
@@ -385,6 +391,8 @@ def test_phone_kill_switch_cancels_pc_active_events(client: TestClient) -> None:
         phone_ws.receive_json()  # ai_config_sync
         phone_ws.receive_json()  # automations_sync
         phone_ws.receive_json()  # pinned_sync
+        phone_ws.receive_json()  # custom_rules_sync
+        phone_ws.receive_json()  # pc_health
         phone_ws.receive_json()  # pc_media_status
         phone_ws.send_json({"type": "kill_switch", "payload": {"reason": "Phone Kill Switch", "source_device": "SM-A536E"}})
         # Round-trip HTTP call ensures handler has completed.
@@ -431,10 +439,10 @@ def test_auto_mode_prefers_llm_with_rolling_context(client: TestClient, monkeypa
 
     monkeypatch.setattr(router, "_call_gemini", fake_gemini)
 
-    res = client.post("/api/command", json={"transcript": "open youtube", "dry_run": False})
+    res = client.post("/api/command", json={"transcript": "make it 8:30 instead", "dry_run": False})
     assert res.status_code == 200
     evt = res.json()["event"]
-    # LLM-first: even "open youtube" went to Cloud 1 first instead of Local Rule.
+    # Confidence-gated escalation: contextual follow-up escalates straight to Cloud 1 with rolling history.
     assert evt["ai_tier"] == "CLOUD_1"
     ctx = captured["context"]
     assert isinstance(ctx, dict)
@@ -510,6 +518,8 @@ def test_notification_mirror_and_quick_reply(client: TestClient) -> None:
         phone_ws.receive_json()  # ai_config_sync
         phone_ws.receive_json()  # automations_sync
         phone_ws.receive_json()  # pinned_sync
+        phone_ws.receive_json()  # custom_rules_sync
+        phone_ws.receive_json()  # pc_health
         phone_ws.receive_json()  # pc_media_status
 
         phone_ws.send_json(
@@ -872,29 +882,71 @@ def test_bidirectional_pinned_sync(client: TestClient) -> None:
     assert not any(p["id"] == "pin-phone-1" for p in client.get("/api/pinned").json()["items"])
 
 
-def test_read_pc_screen_schema_and_local_rule(client: TestClient) -> None:
-    from backend.router import parse_local_rule
+def test_confidence_gated_escalation_and_rule_cache(client: TestClient) -> None:
+    from backend.router import _AMBIGUOUS_REF_RE, parse_local_rule
 
-    plan = {
-        "schema_version": "1.0",
-        "plan_id": "ocr-1",
-        "ai_tier": "LOCAL_RULE",
-        "spoken_reply": "Reading PC screen.",
-        "requires_confirmation": False,
-        "confidence": 0.95,
-        "steps": [{"action": "read_pc_screen", "copy_to_clipboard": True}],
-    }
-    valid, errors = validate_action_plan(plan)
-    assert valid is True, errors
+    clear = parse_local_rule("set alarm for 7:30 pm")
+    assert clear is not None
+    assert clear["confidence"] >= 0.85
+    assert not _AMBIGUOUS_REF_RE.search("set alarm for 7:30 pm")
+    assert _AMBIGUOUS_REF_RE.search("text him that I'm coming")
 
-    rule = parse_local_rule("read my pc screen")
-    assert rule is not None
-    assert rule["steps"][0]["action"] == "read_pc_screen"
+    # Auto-Promoted Rule Cache ("Pin as Local Rule")
+    pin_res = client.post(
+        "/api/rules/pin",
+        json={
+            "phrase": "movie night mode",
+            "created_by": "pc",
+            "plan_json": {
+                "schema_version": "1.0",
+                "plan_id": "pin-1",
+                "ai_tier": "LOCAL_RULE",
+                "spoken_reply": "Dimming PC brightness for movie night.",
+                "requires_confirmation": False,
+                "confidence": 0.99,
+                "steps": [{"action": "pc_control", "command": "set_brightness", "value": 25}],
+            },
+        },
+    )
+    assert pin_res.status_code == 200
+    rid = pin_res.json()["item"]["id"]
 
-    r = client.post("/api/pc/ocr", json={"copy_to_clipboard": True})
-    assert r.status_code == 200
-    assert r.json()["ok"] is True
-    assert "text" in r.json()
+    rules = client.get("/api/rules").json()["items"]
+    assert any(r["id"] == rid for r in rules)
+
+    cmd_res = client.post("/api/command", json={"transcript": "Movie night mode!", "dry_run": True})
+    assert cmd_res.status_code == 200
+    assert cmd_res.json()["event"]["ai_tier"] == "LOCAL_RULE"
+
+    del_res = client.delete(f"/api/rules/{rid}")
+    assert del_res.status_code == 200
+
+
+def test_queue_manager_ttl_and_health_and_wake_check(client: TestClient) -> None:
+    store = client.app.state.store
+    q = store.add_queued_command("open youtube", source="pc", reason="Phone offline", ttl_minutes=15)
+    listed = client.get("/api/queue").json()["items"]
+    assert any(i["id"] == q.id and i["status"] == "queued" for i in listed)
+
+    rm = client.delete(f"/api/queue/{q.id}")
+    assert rm.status_code == 200
+
+    hm = client.get("/api/pc/health-metrics")
+    assert hm.status_code == 200
+    assert "ac_online" in hm.json()
+    assert "ram_used_pct" in hm.json()
+
+    st = client.get("/api/status").json()
+    assert "quota" in st and "pc_health" in st and "last_tier" in st
+
+    token = client.get("/api/pairing/qr").json()["payload"]["token"]
+    wk = client.post(
+        "/api/voice/wake-check",
+        headers={"Authorization": f"Bearer {token}"},
+        files={"file": ("wake.wav", b"", "audio/wav")},
+    )
+    assert wk.status_code == 200
+    assert wk.json()["matched"] is False
 
 
 def test_messenger_chat_heads_filtered(client: TestClient) -> None:

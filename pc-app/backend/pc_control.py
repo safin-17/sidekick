@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import get_app_data_dir
+from .ollama_helper import is_ollama_online
+from .win_subproc import hidden_subprocess_kwargs
 
 # Win32 Virtual-Key codes for media & volume control
 _VK_VOLUME_MUTE = 0xAD
@@ -131,7 +133,7 @@ def get_pc_brightness() -> int | None:
             capture_output=True,
             text=True,
             timeout=4,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
         raw = (res.stdout or "").strip()
         if raw.isdigit():
@@ -161,7 +163,7 @@ def set_pc_brightness(pct: int) -> tuple[bool, int]:
             capture_output=True,
             text=True,
             timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
         return ("OK" in (res.stdout or "")), clamped
     except Exception:
@@ -277,7 +279,7 @@ def execute_pc_control(command: str, value: int | None = None, data_dir: Path | 
                             ],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            **hidden_subprocess_kwargs(),
                         )
                     except Exception:
                         pass
@@ -341,12 +343,12 @@ def open_pc_app_or_url(app_name: str = "", url: str = "") -> dict[str, Any]:
             return {"ok": True, "detail": f"Opened {clean_app} on PC"}
         resolved = shutil.which(cand)
         if resolved:
-            subprocess.Popen([resolved], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            subprocess.Popen([resolved], **hidden_subprocess_kwargs())
             return {"ok": True, "detail": f"Opened {clean_app} on PC"}
 
     direct = shutil.which(low) or shutil.which(f"{low}.exe")
     if direct:
-        subprocess.Popen([direct], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        subprocess.Popen([direct], **hidden_subprocess_kwargs())
         return {"ok": True, "detail": f"Opened {clean_app} on PC"}
 
     lnk = _find_start_menu_shortcut(low)
@@ -357,7 +359,8 @@ def open_pc_app_or_url(app_name: str = "", url: str = "") -> dict[str, Any]:
     return {"ok": False, "detail": f"Could not find PC app: {clean_app}"}
 
 
-# --- Trackpad / Mouse helpers (Win32 mouse_event) ---
+# --- Trackpad / Mouse helpers (modern Win32 SendInput) ---
+_INPUT_MOUSE = 0
 _MOUSEEVENTF_MOVE = 0x0001
 _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
@@ -368,12 +371,48 @@ _MOUSEEVENTF_MIDDLEUP = 0x0040
 _MOUSEEVENTF_WHEEL = 0x0800
 
 
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.wintypes.LONG),
+        ("dy", ctypes.wintypes.LONG),
+        ("mouseData", ctypes.wintypes.DWORD),
+        ("dwFlags", ctypes.wintypes.DWORD),
+        ("time", ctypes.wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+def _send_mouse_input(flags: int, dx: int = 0, dy: int = 0, mouse_data: int = 0) -> None:
+    inp = _INPUT(
+        type=_INPUT_MOUSE,
+        union=_INPUT_UNION(
+            mi=_MOUSEINPUT(
+                dx=int(dx),
+                dy=int(dy),
+                mouseData=ctypes.wintypes.DWORD(int(mouse_data) & 0xFFFFFFFF),
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=0,
+            )
+        ),
+    )
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
 def move_pc_mouse(dx: int, dy: int) -> dict[str, Any]:
     ix = max(-400, min(400, int(dx)))
     iy = max(-400, min(400, int(dy)))
     if sys.platform == "win32" and os.environ.get("SIDEKICK_DATA_DIR") is None:
         try:
-            ctypes.windll.user32.mouse_event(_MOUSEEVENTF_MOVE, ix, iy, 0, 0)
+            _send_mouse_input(_MOUSEEVENTF_MOVE, dx=ix, dy=iy)
         except Exception:
             return {"ok": False, "dx": ix, "dy": iy}
     return {"ok": True, "dx": ix, "dy": iy}
@@ -390,10 +429,9 @@ def click_pc_mouse(button: str = "left", double: bool = False) -> dict[str, Any]
         down, up = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
     if sys.platform == "win32" and os.environ.get("SIDEKICK_DATA_DIR") is None:
         try:
-            user32 = ctypes.windll.user32
             for _ in range(2 if double else 1):
-                user32.mouse_event(down, 0, 0, 0, 0)
-                user32.mouse_event(up, 0, 0, 0, 0)
+                _send_mouse_input(down)
+                _send_mouse_input(up)
                 if double:
                     time.sleep(0.05)
         except Exception:
@@ -405,10 +443,119 @@ def scroll_pc_mouse(delta: int) -> dict[str, Any]:
     d = max(-10, min(10, int(delta)))
     if sys.platform == "win32" and os.environ.get("SIDEKICK_DATA_DIR") is None:
         try:
-            ctypes.windll.user32.mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, d * 120, 0)
+            _send_mouse_input(_MOUSEEVENTF_WHEEL, mouse_data=d * 120)
         except Exception:
             return {"ok": False, "delta": d}
     return {"ok": True, "delta": d}
+
+
+# --- Pure Win32 Active Window & Pre-flight PC Health (zero subprocesses) ---
+def get_active_window_info() -> dict[str, str]:
+    if sys.platform != "win32" or os.environ.get("SIDEKICK_DATA_DIR") is not None:
+        return {"title": "", "process": ""}
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return {"title": "", "process": ""}
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()[:200]
+        proc_name = ""
+        pid = ctypes.wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if hproc:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(260)
+                    sz = ctypes.wintypes.DWORD(260)
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(sz)):
+                        proc_name = Path(pbuf.value).name[:80]
+                finally:
+                    kernel32.CloseHandle(hproc)
+        return {"title": title, "process": proc_name}
+    except Exception:
+        return {"title": "", "process": ""}
+
+
+def get_pc_health_metrics() -> dict[str, Any]:
+    if sys.platform != "win32" or os.environ.get("SIDEKICK_DATA_DIR") is not None:
+        return {
+            "ac_online": True,
+            "battery_pct": 100,
+            "ram_used_pct": 42,
+            "ollama_online": False,
+            "laptop_llm_recommended": False,
+            "skip_reason": "offline",
+        }
+    ac_online = True
+    battery_pct = 100
+    ram_used_pct = 0
+    try:
+        class SYSTEM_POWER_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_ubyte),
+                ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte),
+                ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", ctypes.wintypes.DWORD),
+                ("BatteryFullLifeTime", ctypes.wintypes.DWORD),
+            ]
+
+        sps = SYSTEM_POWER_STATUS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+            ac_online = sps.ACLineStatus != 0
+            if 0 <= sps.BatteryLifePercent <= 100:
+                battery_pct = int(sps.BatteryLifePercent)
+    except Exception:
+        pass
+
+    try:
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.wintypes.DWORD),
+                ("dwMemoryLoad", ctypes.wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        ms = MEMORYSTATUSEX()
+        ms.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            ram_used_pct = int(ms.dwMemoryLoad)
+    except Exception:
+        pass
+
+    ollama_online = is_ollama_online(timeout_s=0.3)
+    if not ollama_online:
+        recommended = False
+        skip_reason = "offline"
+    elif (not ac_online) and battery_pct < 25:
+        recommended = False
+        skip_reason = "battery"
+    else:
+        recommended = True
+        skip_reason = ""
+
+    return {
+        "ac_online": ac_online,
+        "battery_pct": battery_pct,
+        "ram_used_pct": ram_used_pct,
+        "ollama_online": ollama_online,
+        "laptop_llm_recommended": recommended,
+        "skip_reason": skip_reason,
+    }
 
 
 # --- Now Playing (WinRT GlobalSystemMediaTransportControls) ---
@@ -460,7 +607,7 @@ Write-Output ($out | ConvertTo-Json -Compress)
             capture_output=True,
             text=True,
             timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
         raw = (res.stdout or "").strip()
         if raw.startswith("{"):
@@ -478,92 +625,6 @@ Write-Output ($out | ConvertTo-Json -Compress)
         _now_playing_cache["ts"] = time.monotonic()
         _now_playing_cache["data"] = data
     return dict(data)
-
-
-# --- Voice-Activated Screen OCR (Windows 11 Built-in WinRT OCR, 100% offline) ---
-def ocr_pc_screen(data_dir: Path | None = None, copy_to_clipboard: bool = True) -> dict[str, Any]:
-    if sys.platform != "win32":
-        return {"ok": False, "text": "", "copied": False, "char_count": 0, "error": "OCR requires Windows"}
-    if os.environ.get("SIDEKICK_DATA_DIR") is not None:
-        return {"ok": True, "text": "Sample OCR text", "copied": bool(copy_to_clipboard), "char_count": 15}
-
-    out_dir = data_dir or get_app_data_dir()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tmp_png = out_dir / "tmp_ocr.png"
-    try:
-        from PIL import ImageGrab
-
-        img = ImageGrab.grab().convert("RGB")
-        img.save(tmp_png, format="PNG")
-    except Exception as exc:
-        return {"ok": False, "text": "", "copied": False, "char_count": 0, "error": f"Screen grab failed: {exc}"}
-
-    escaped_path = str(tmp_png).replace("'", "''")
-    ps_script = f"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
-Function Await($WinRtTask, $ResultType) {{
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(8000) | Out-Null
-    return $netTask.Result
-}}
-[Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
-[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
-[Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped_path}')) ([Windows.Storage.StorageFile])
-$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $engine) {{
-    $lang = [Windows.Globalization.Language]::new('en-US')
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
-}}
-$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$stream.Dispose()
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Write-Output ($result.Lines | ForEach-Object {{ $_.Text }})
-"""
-    try:
-        res = subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=14,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        text = (res.stdout or "").strip()
-        if res.returncode != 0 and not text:
-            err = (res.stderr or "WinRT OCR failed").strip()[:200]
-            return {"ok": False, "text": "", "copied": False, "char_count": 0, "error": err}
-        copied = False
-        if copy_to_clipboard and text:
-            try:
-                import pyperclip
-
-                pyperclip.copy(text)
-                copied = True
-            except Exception:
-                pass
-        return {
-            "ok": True,
-            "text": text,
-            "copied": copied,
-            "char_count": len(text),
-            "detail": f"Extracted {len(text)} chars" + (" & copied to clipboard" if copied else "") if text else "No readable text found on screen",
-        }
-    except Exception as exc:
-        return {"ok": False, "text": "", "copied": False, "char_count": 0, "error": f"OCR error: {exc}"}
-    finally:
-        try:
-            if tmp_png.exists():
-                tmp_png.unlink()
-        except OSError:
-            pass
 
 
 # --- Windows Toast Notification Listener (PC -> Phone Mirror) ---
@@ -618,7 +679,7 @@ Write-Output ($out | ConvertTo-Json -Compress)
             encoding="utf-8",
             errors="replace",
             timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **hidden_subprocess_kwargs(),
         )
         raw = (res.stdout or "").strip()
         if not raw or raw == "[]":

@@ -52,6 +52,43 @@ export interface PhoneTelemetry {
   last_seen_ts?: number;
 }
 
+export interface QuotaStatus {
+  cloud1_used: number;
+  cloud1_limit: number;
+  cloud2_used: number;
+  cloud2_limit: number;
+}
+
+export interface PcHealthMetrics {
+  ac_online: boolean;
+  battery_pct: number;
+  ram_used_pct: number;
+  ollama_online: boolean;
+  laptop_llm_recommended: boolean;
+  skip_reason: string;
+}
+
+export interface CustomRule {
+  id: string;
+  phrase: string;
+  normalized_phrase: string;
+  plan_json: Record<string, unknown>;
+  created_by: string;
+  use_count: number;
+  created_ts: number;
+}
+
+export interface QueuedCommand {
+  id: string;
+  transcript: string;
+  source: string;
+  plan_json?: Record<string, unknown> | null;
+  status: 'queued' | 'expired' | 'retried' | 'cancelled';
+  reason: string;
+  created_ts: number;
+  expires_ts: number;
+}
+
 export interface SideKickStatus {
   connection_state: 'LAN' | 'CLOUD' | 'OFFLINE';
   phone_connected: boolean;
@@ -75,6 +112,7 @@ export interface SideKickStatus {
   auto_otp_clipboard?: boolean;
   mirror_pc_notifications?: boolean;
   wake_word_enabled?: boolean;
+  confirm_before_sending_messages?: boolean;
   notification_toast_apps?: string[];
   notification_count?: number;
   active_progress_count?: number;
@@ -84,6 +122,10 @@ export interface SideKickStatus {
     cloud2_api_key_set: boolean;
   };
   active_tier: AiTier;
+  last_tier?: AiTier;
+  last_latency_ms?: number;
+  quota?: QuotaStatus;
+  pc_health?: PcHealthMetrics;
   tier_availability?: Record<AiTier, boolean>;
   ollama_models?: string[];
   phone: PhoneTelemetry;

@@ -3,8 +3,8 @@ package com.safin.sidekick.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +27,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.LaptopWindows
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MusicNote
@@ -93,8 +92,10 @@ import com.safin.sidekick.ai.LocalLlmManager
 import com.safin.sidekick.ai.LocalModelSpec
 import com.safin.sidekick.data.ActivityEntity
 import com.safin.sidekick.data.AiTier
+import com.safin.sidekick.data.CustomRuleEntity
 import com.safin.sidekick.data.PairingConfig
 import com.safin.sidekick.data.PinnedItemEntity
+import com.safin.sidekick.data.QueuedCommandEntity
 import com.safin.sidekick.data.RoutingMode
 import com.safin.sidekick.sync.ApkUpdateInfo
 import com.safin.sidekick.sync.LanConnectionState
@@ -257,6 +258,30 @@ fun HomeScreen(
             ) {
                 AiTier.entries.forEach { tier ->
                     TierPillBadge(tier = tier, highlighted = tier == syncState.activeTier)
+                }
+            }
+            if (syncState.lastTier != null || syncState.pcHealth != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    syncState.lastTier?.let { lt ->
+                        Text(
+                            text = "Last: ${lt.badge}" + if (syncState.lastLatencyMs > 0) " · ${syncState.lastLatencyMs}ms" else "",
+                            color = LiquidTokens.OnSurfaceVariant,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+                    }
+                    syncState.pcHealth?.let { h ->
+                        Text(
+                            text = "PC: ${if (h.acOnline) "AC" else "${h.batteryPct}%"} · RAM ${h.ramUsedPct}%",
+                            color = LiquidTokens.OnSurfaceVariant,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+                    }
                 }
             }
         }
@@ -515,7 +540,11 @@ private fun UpdateBannerCard(
 }
 
 @Composable
-private fun ActivityRow(item: ActivityEntity, onDelete: () -> Unit) {
+private fun ActivityRow(
+    item: ActivityEntity,
+    onDelete: () -> Unit,
+    onPinRule: ((String, String) -> Unit)? = null
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -543,6 +572,16 @@ private fun ActivityRow(item: ActivityEntity, onDelete: () -> Unit) {
         if (item.stepsSummary.isNotBlank()) {
             Text(item.stepsSummary, color = LiquidTokens.Primary.copy(alpha = 0.8f), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
         }
+        if (onPinRule != null && !item.planJson.isNullOrBlank() && item.status == "completed" &&
+            item.aiTier != AiTier.LOCAL_RULE.name && item.aiTier != AiTier.QUEUED.name
+        ) {
+            TextButton(
+                onClick = { onPinRule(item.transcript, item.planJson) },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+            ) {
+                Text("Pin as Local Rule", color = LiquidTokens.TierPhoneLocal, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+            }
+        }
     }
 }
 
@@ -560,9 +599,7 @@ fun PcRemoteScreen(
     onMouseMove: (Int, Int) -> Unit,
     onMouseClick: (String, Boolean) -> Unit,
     onMouseScroll: (Int) -> Unit,
-    onRequestOcr: () -> Unit,
-    onCopyOcr: (String) -> Unit,
-    onClearOcr: () -> Unit
+    onTrackpadActiveChange: (Boolean) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     var volumeSlider by remember { mutableFloatStateOf(50f) }
@@ -737,58 +774,106 @@ fun PcRemoteScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(165.dp)
+                    .height(175.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(Color(0x8805080E))
                     .border(1.dp, Color(0x2E7DD3FC), RoundedCornerShape(20.dp))
                     .pointerInput(Unit) {
-                        var accX = 0f
-                        var accY = 0f
-                        var lastSend = 0L
-                        detectDragGestures(
-                            onDragEnd = {
+                        var lastTapTime = 0L
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            onTrackpadActiveChange(true)
+                            try {
+                                var moved = false
+                                var maxPointers = 1
+                                var accX = 0f
+                                var accY = 0f
+                                var scrollAcc = 0f
+                                var lastSend = 0L
+                                val downTime = System.currentTimeMillis()
+                                val lastPos = mutableMapOf(down.id to down.position)
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val active = event.changes.filter { it.pressed }
+                                    if (active.isEmpty()) break
+                                    if (active.size > maxPointers) maxPointers = active.size
+
+                                    if (active.size >= 2) {
+                                        var avgDy = 0f
+                                        var cnt = 0
+                                        active.forEach { ch ->
+                                            val prev = lastPos[ch.id] ?: ch.previousPosition
+                                            avgDy += (ch.position.y - prev.y)
+                                            lastPos[ch.id] = ch.position
+                                            cnt++
+                                        }
+                                        if (cnt > 0) {
+                                            val dy = avgDy / cnt
+                                            if (kotlin.math.abs(dy) > 1.5f) moved = true
+                                            scrollAcc += dy
+                                            if (kotlin.math.abs(scrollAcc) >= 22f) {
+                                                val steps = (-scrollAcc / 22f).toInt()
+                                                if (steps != 0) onMouseScroll(steps)
+                                                scrollAcc = 0f
+                                            }
+                                        }
+                                        active.forEach { it.consume() }
+                                    } else {
+                                        val ch = active[0]
+                                        val prev = lastPos[ch.id] ?: ch.previousPosition
+                                        val dx = ch.position.x - prev.x
+                                        val dy = ch.position.y - prev.y
+                                        lastPos[ch.id] = ch.position
+                                        if (kotlin.math.abs(dx) > 1f || kotlin.math.abs(dy) > 1f) {
+                                            moved = true
+                                            val speed = kotlin.math.hypot(dx, dy)
+                                            val gain = 1.2f + (speed / 10f).coerceAtMost(3.0f)
+                                            accX += dx * gain
+                                            accY += dy * gain
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastSend >= 14L) {
+                                                val ix = accX.toInt()
+                                                val iy = accY.toInt()
+                                                if (ix != 0 || iy != 0) {
+                                                    onMouseMove(ix, iy)
+                                                    accX -= ix
+                                                    accY -= iy
+                                                    lastSend = now
+                                                }
+                                            }
+                                        }
+                                        ch.consume()
+                                    }
+                                }
                                 val ix = accX.toInt()
                                 val iy = accY.toInt()
                                 if (ix != 0 || iy != 0) onMouseMove(ix, iy)
-                                accX = 0f
-                                accY = 0f
-                            }
-                        ) { change, dragAmount ->
-                            change.consume()
-                            accX += dragAmount.x * 1.8f
-                            accY += dragAmount.y * 1.8f
-                            val now = System.currentTimeMillis()
-                            if (now - lastSend >= 28L) {
-                                val ix = accX.toInt()
-                                val iy = accY.toInt()
-                                if (ix != 0 || iy != 0) {
-                                    onMouseMove(ix, iy)
-                                    accX -= ix
-                                    accY -= iy
-                                    lastSend = now
+
+                                val elapsed = System.currentTimeMillis() - downTime
+                                if (!moved && elapsed < 260L) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (maxPointers >= 2) {
+                                        onMouseClick("right", false)
+                                    } else {
+                                        val now = System.currentTimeMillis()
+                                        val dbl = (now - lastTapTime) < 280L
+                                        onMouseClick("left", dbl)
+                                        lastTapTime = if (dbl) 0L else now
+                                    }
                                 }
+                            } finally {
+                                onTrackpadActiveChange(false)
                             }
                         }
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onMouseClick("left", false)
-                            },
-                            onDoubleTap = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onMouseClick("left", true)
-                            }
-                        )
                     },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    "Drag to move · Tap to click · Double-tap",
+                    "1 finger: move & tap · 2 fingers: scroll & right-click",
                     color = LiquidTokens.OnSurfaceVariant.copy(alpha = 0.55f),
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
+                    fontSize = 10.sp
                 )
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -844,55 +929,14 @@ fun PcRemoteScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("Screen & OCR", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onRequestOcr()
-                        },
-                        enabled = !syncState.ocrLoading,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x337DD3FC), contentColor = LiquidTokens.Primary)
-                    ) {
-                        Icon(Icons.Rounded.DocumentScanner, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (syncState.ocrLoading) "Reading..." else "OCR", fontSize = 12.sp)
-                    }
-                    Button(onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onCaptureScreenshot()
-                    }, shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.Primary, contentColor = LiquidTokens.OnPrimary)) {
-                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Capture", fontSize = 12.sp)
-                    }
-                }
-            }
-            syncState.latestOcrText?.let { ocrText ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0x8805080E))
-                        .border(1.dp, Color(0x337DD3FC), RoundedCornerShape(16.dp))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("OCR Text (${ocrText.length} chars)", color = LiquidTokens.Primary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                        Row {
-                            IconButton(onClick = { onCopyOcr(ocrText) }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = LiquidTokens.Primary, modifier = Modifier.size(16.dp))
-                            }
-                            IconButton(onClick = onClearOcr, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Dismiss", tint = LiquidTokens.OnSurfaceVariant, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-                    SelectionContainer {
-                        Text(ocrText.take(600), color = LiquidTokens.OnSurface, fontSize = 12.sp, lineHeight = 17.sp)
-                    }
+                Text("Live PC Screenshot", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Button(onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onCaptureScreenshot()
+                }, shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = LiquidTokens.Primary, contentColor = LiquidTokens.OnPrimary)) {
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Capture", fontSize = 12.sp)
                 }
             }
             val path = syncState.latestScreenshotPath
@@ -968,28 +1012,67 @@ fun PcRemoteScreen(
 @Composable
 fun ActivityScreen(
     activities: List<ActivityEntity>,
+    queuedCommands: List<QueuedCommandEntity> = emptyList(),
     onDelete: (String) -> Unit,
-    onClearAll: () -> Unit
+    onClearAll: () -> Unit,
+    onPinRule: (String, String) -> Unit = { _, _ -> },
+    onRetryQueued: (QueuedCommandEntity) -> Unit = {},
+    onCancelQueued: (String) -> Unit = {}
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .liquidGlassCard(RoundedCornerShape(26.dp))
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Activity & Audit Log", color = LiquidTokens.OnSurface, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            if (activities.isNotEmpty()) {
-                TextButton(onClick = onClearAll) {
-                    Text("Clear All", color = Color(0xFFFCA5A5), fontSize = 12.sp)
+    val activeQueue = queuedCommands.filter { it.status == "queued" || it.status == "expired" }
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        if (activeQueue.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassCard(RoundedCornerShape(26.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Queue Manager (${activeQueue.size})", color = LiquidTokens.TierQueued, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                activeQueue.forEach { q ->
+                    val expired = q.status == "expired" || q.expiresTs <= System.currentTimeMillis()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x8005080E))
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(q.transcript, color = LiquidTokens.OnSurface, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text(if (expired) "Expired (15-min TTL)" else q.reason, color = LiquidTokens.OnSurfaceVariant, fontSize = 10.sp)
+                        }
+                        Row {
+                            TextButton(onClick = { onRetryQueued(q) }) { Text("Retry", color = LiquidTokens.Primary, fontSize = 11.sp) }
+                            TextButton(onClick = { onCancelQueued(q.id) }) { Text("Cancel", color = Color(0xFFFCA5A5), fontSize = 11.sp) }
+                        }
+                    }
                 }
             }
         }
-        if (activities.isEmpty()) {
-            Text("No commands recorded yet.", color = LiquidTokens.OnSurfaceVariant, fontSize = 13.sp)
-        } else {
-            activities.forEach { ActivityRow(it, onDelete = { onDelete(it.id) }) }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlassCard(RoundedCornerShape(26.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Activity & Audit Log", color = LiquidTokens.OnSurface, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                if (activities.isNotEmpty()) {
+                    TextButton(onClick = onClearAll) {
+                        Text("Clear All", color = Color(0xFFFCA5A5), fontSize = 12.sp)
+                    }
+                }
+            }
+            if (activities.isEmpty()) {
+                Text("No commands recorded yet.", color = LiquidTokens.OnSurfaceVariant, fontSize = 13.sp)
+            } else {
+                activities.forEach { ActivityRow(it, onDelete = { onDelete(it.id) }, onPinRule = onPinRule) }
+            }
         }
     }
 }
@@ -1230,6 +1313,7 @@ fun SettingsScreen(
     onToggleDryRun: (Boolean) -> Unit,
     onSaveRemoteHost: (String) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
+    onToggleConfirmMessages: (Boolean) -> Unit,
     canDrawOverlays: Boolean,
     onRequestOverlayPermission: () -> Unit,
     accessibilityEnabled: Boolean,
@@ -1293,14 +1377,21 @@ fun SettingsScreen(
         // Hands-Free Wake Word Card
         Column(
             modifier = Modifier.fillMaxWidth().liquidGlassCard(RoundedCornerShape(26.dp)).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Hands-Free Wake Word", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Say \"Hey SideKick\" while app is open (off by default).", color = LiquidTokens.OnSurfaceVariant, fontSize = 11.sp)
+                    Text("Silent Wake Word", color = LiquidTokens.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Say \"Hey SideKick\" silently (zero mic beeps, uses AudioRecord).", color = LiquidTokens.OnSurfaceVariant, fontSize = 11.sp)
                 }
                 Switch(checked = config.wakeWordEnabled, onCheckedChange = onToggleWakeWord)
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Confirm Before Messages", color = LiquidTokens.OnSurface, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Show Red Safety Gate before sending SMS/WhatsApp/Messenger.", color = LiquidTokens.OnSurfaceVariant, fontSize = 11.sp)
+                }
+                Switch(checked = config.confirmBeforeMessages, onCheckedChange = onToggleConfirmMessages)
             }
         }
 

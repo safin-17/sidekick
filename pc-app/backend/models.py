@@ -136,6 +136,7 @@ class SettingsPatchRequest(BaseModel):
     auto_otp_clipboard: bool | None = None
     mirror_pc_notifications: bool | None = None
     wake_word_enabled: bool | None = None
+    confirm_before_sending_messages: bool | None = None
 
 
 class PcNotifyPhoneRequest(BaseModel):
@@ -144,9 +145,31 @@ class PcNotifyPhoneRequest(BaseModel):
     app_name: str = Field(default="SideKick PC", max_length=80)
 
 
-class PcOcrRequest(BaseModel):
-    copy_to_clipboard: bool = True
-    prompt: str = Field(default="", max_length=400)
+class PinRuleRequest(BaseModel):
+    phrase: str = Field(min_length=1, max_length=400)
+    plan_json: dict[str, Any]
+    created_by: str = "pc"
+
+
+class CustomRule(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    phrase: str
+    normalized_phrase: str
+    plan_json: dict[str, Any]
+    created_by: str = "pc"
+    use_count: int = 0
+    created_ts: int = Field(default_factory=now_ms)
+
+
+class QueuedCommand(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    transcript: str
+    source: str = "pc"
+    plan_json: dict[str, Any] | None = None
+    status: str = "queued"  # queued | expired | retried | cancelled
+    reason: str = ""
+    created_ts: int = Field(default_factory=now_ms)
+    expires_ts: int = Field(default_factory=lambda: now_ms() + 15 * 60 * 1000)
 
 
 class PcControlRequest(BaseModel):

@@ -35,6 +35,8 @@ export function App() {
     timeline,
     pinned,
     automations,
+    customRules,
+    queuedCommands,
     fileTransfers,
     notifications,
     clipboardItems,
@@ -54,6 +56,10 @@ export function App() {
     sendFilesToPhone,
     openTransfersFolder,
     deleteFileTransfer,
+    pinAsLocalRule,
+    deleteCustomRule,
+    retryQueuedCommand,
+    cancelQueuedCommand,
     sendQuickNote,
     deletePinned,
     createAutomation,
@@ -232,6 +238,7 @@ export function App() {
                     events={timeline}
                     compact
                     onRetry={(transcript) => sendCommand(transcript, status?.dry_run)}
+                    onPinRule={pinAsLocalRule}
                     onDelete={deleteTimelineEvent}
                     onClearAll={clearTimeline}
                     onApprove={approveCommand}
@@ -264,7 +271,11 @@ export function App() {
         {activeTab === 'activity' && (
           <ActivityPage
             events={timeline}
+            queuedCommands={queuedCommands}
             onRetry={(transcript) => sendCommand(transcript, status?.dry_run)}
+            onPinRule={pinAsLocalRule}
+            onRetryQueued={retryQueuedCommand}
+            onCancelQueued={cancelQueuedCommand}
             onDelete={deleteTimelineEvent}
             onClearAll={clearTimeline}
             onApprove={approveCommand}
@@ -276,8 +287,10 @@ export function App() {
           <WidgetsRulesPage
             pinned={pinned}
             automations={automations}
+            customRules={customRules}
             onOpenNote={() => setNoteOpen(true)}
             onDeletePinned={deletePinned}
+            onDeleteCustomRule={deleteCustomRule}
             onCreateAutomation={createAutomation}
             onToggleAutomation={toggleAutomation}
             onDeleteAutomation={deleteAutomation}

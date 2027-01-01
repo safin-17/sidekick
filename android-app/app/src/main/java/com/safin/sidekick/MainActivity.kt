@@ -94,6 +94,7 @@ import com.safin.sidekick.ui.theme.liquidCrimsonGlass
 import com.safin.sidekick.ui.theme.liquidGlassCard
 import com.safin.sidekick.ui.theme.liquidSuccessGlass
 import com.safin.sidekick.voice.AndroidVoiceInput
+import com.safin.sidekick.voice.SilentWakeWordDetector
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -161,8 +162,10 @@ private fun SideKickRoot(
     val activities by app.db.dao().observeActivities().collectAsState(initial = emptyList())
     val pinned by app.db.dao().observePinned().collectAsState(initial = emptyList())
     val automations by app.db.dao().observeAutomations().collectAsState(initial = emptyList())
+    val queuedCommands by app.db.dao().observeQueuedCommands().collectAsState(initial = emptyList())
 
     var tab by remember { mutableStateOf(AppTab.HOME) }
+    var trackpadActive by remember { mutableStateOf(false) }
     var qrOpen by remember { mutableStateOf(false) }
     var transcript by remember { mutableStateOf("") }
     var isListening by remember { mutableStateOf(false) }
@@ -222,35 +225,34 @@ private fun SideKickRoot(
         }
     }
 
-    // Optional hands-free wake word ("Hey SideKick") while app is open in foreground
-    LaunchedEffect(config.wakeWordEnabled, hasMic, isListening) {
-        if (config.wakeWordEnabled && hasMic && !isListening) {
-            while (config.wakeWordEnabled && hasMic && !isListening) {
-                kotlinx.coroutines.delay(900L)
-                if (!config.wakeWordEnabled || isListening) break
-                val done = kotlinx.coroutines.CompletableDeferred<String?>()
-                voiceInput.start(
-                    onPartial = {},
-                    onFinal = { spoken -> if (!done.isCompleted) done.complete(spoken) },
-                    onError = { if (!done.isCompleted) done.complete(null) }
-                )
-                val heard = done.await()?.trim().orEmpty()
-                val low = heard.lowercase()
-                val wakePhrases = listOf("hey sidekick", "hey side kick", "sidekick", "side kick")
-                val matched = wakePhrases.firstOrNull { low.contains(it) }
-                if (matched != null) {
-                    val idx = low.indexOf(matched) + matched.length
-                    val remainder = heard.substring(idx).trim().trimStart(',', ':', '.', ' ')
-                    if (remainder.isNotBlank()) {
-                        app.syncClient.showFeedback("Heard wake word ✓", FeedbackTone.SUCCESS, 1200L)
-                        app.syncClient.sendPhoneCommand(remainder, config)
+    // True silent "Hey Google"-style wake word detector (AudioRecord — ZERO system mic beeps!)
+    val wakeDetector = remember {
+        SilentWakeWordDetector(
+            baseUrlProvider = { app.syncClient.activeBaseUrl() },
+            configProvider = { config },
+            pcOnlineProvider = { syncState.connectionState != LanConnectionState.OFFLINE },
+            onWakeTriggered = { inlineCmd ->
+                scope.launch(Dispatchers.Main) {
+                    if (inlineCmd.isNotBlank()) {
+                        app.syncClient.showFeedback("Wake: \"$inlineCmd\" ✓", FeedbackTone.SUCCESS, 1400L)
+                        app.syncClient.sendPhoneCommand(inlineCmd, config)
                     } else {
                         tab = AppTab.HOME
                         startListening()
-                        break
                     }
                 }
             }
+        )
+    }
+    DisposableEffect(Unit) {
+        onDispose { wakeDetector.stop() }
+    }
+    LaunchedEffect(config.wakeWordEnabled, hasMic, isListening) {
+        if (config.wakeWordEnabled && hasMic && !isListening) {
+            wakeDetector.start()
+            wakeDetector.resume()
+        } else {
+            wakeDetector.pause()
         }
     }
 
@@ -344,7 +346,7 @@ private fun SideKickRoot(
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(rememberScrollState(), enabled = !trackpadActive)
                     .padding(start = 16.dp, end = 16.dp, top = 76.dp, bottom = 104.dp)
             ) {
                 when (tab) {
@@ -426,19 +428,17 @@ private fun SideKickRoot(
                         onMouseMove = { dx, dy -> app.syncClient.sendMouseMove(dx, dy) },
                         onMouseClick = { btn, dbl -> app.syncClient.sendMouseClick(btn, dbl) },
                         onMouseScroll = { delta -> app.syncClient.sendMouseScroll(delta) },
-                        onRequestOcr = { app.syncClient.requestPcOcr() },
-                        onCopyOcr = { text ->
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("SideKick OCR", text))
-                            app.syncClient.showFeedback("OCR text copied ✓", FeedbackTone.SUCCESS)
-                        },
-                        onClearOcr = { app.syncClient.clearPcOcr() }
+                        onTrackpadActiveChange = { active -> trackpadActive = active }
                     )
 
                     AppTab.ACTIVITY -> ActivityScreen(
                         activities = activities,
+                        queuedCommands = queuedCommands,
                         onDelete = { app.syncClient.deleteActivity(it) },
-                        onClearAll = { app.syncClient.clearActivities() }
+                        onClearAll = { app.syncClient.clearActivities() },
+                        onPinRule = { phrase, planJson -> app.syncClient.pinAsLocalRule(phrase, planJson) },
+                        onRetryQueued = { q -> app.syncClient.retryQueuedCommand(q, config) },
+                        onCancelQueued = { id -> app.syncClient.cancelQueuedCommand(id) }
                     )
 
                     AppTab.WIDGETS -> WidgetsRulesScreen(
@@ -534,7 +534,16 @@ private fun SideKickRoot(
                             scope.launch {
                                 app.prefs.setWakeWordEnabled(enabled)
                                 app.syncClient.showFeedback(
-                                    if (enabled) "Wake word enabled" else "Wake word off",
+                                    if (enabled) "Silent wake word on" else "Wake word off",
+                                    FeedbackTone.INFO
+                                )
+                            }
+                        },
+                        onToggleConfirmMessages = { enabled ->
+                            scope.launch {
+                                app.prefs.setConfirmBeforeMessages(enabled)
+                                app.syncClient.showFeedback(
+                                    if (enabled) "Message confirmation on" else "Message confirmation off",
                                     FeedbackTone.INFO
                                 )
                             }

@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import json
 import re
 import socket
-import subprocess
 import sys
+import time
 from typing import Any
 
 from .config import ConfigManager, get_lan_ip
 from .models import PairingPayload
 
 _CGNAT_RE = re.compile(r"\b(100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b")
+_vpn_cache: dict[str, Any] = {"ts": 0.0, "ip": None}
 
 
 def _extract_cgnat_ip(ips: list[str]) -> str | None:
@@ -22,8 +24,57 @@ def _extract_cgnat_ip(ips: list[str]) -> str | None:
     return None
 
 
+def _get_win32_adapter_ipv4s() -> list[str]:
+    """Pure Win32 iphlpapi.GetIpAddrTable — zero subprocesses, <1ms, 64-bit safe."""
+    if sys.platform != "win32":
+        return []
+    ips: list[str] = []
+    try:
+        ERROR_INSUFFICIENT_BUFFER = 122
+
+        class MIB_IPADDRROW(ctypes.Structure):
+            _fields_ = [
+                ("dwAddr", ctypes.c_uint32),
+                ("dwIndex", ctypes.c_uint32),
+                ("dwMask", ctypes.c_uint32),
+                ("dwBCastAddr", ctypes.c_uint32),
+                ("dwReasmSize", ctypes.c_uint32),
+                ("unused1", ctypes.c_uint16),
+                ("wType", ctypes.c_uint16),
+            ]
+
+        iphlpapi = ctypes.windll.iphlpapi
+        size = ctypes.c_ulong(0)
+        ret = iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False)
+        if ret != ERROR_INSUFFICIENT_BUFFER or size.value == 0:
+            return []
+        buf = ctypes.create_string_buffer(size.value)
+        ret = iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), False)
+        if ret != 0:
+            return []
+        count = ctypes.c_uint32.from_buffer(buf, 0).value
+        row_size = ctypes.sizeof(MIB_IPADDRROW)
+        for i in range(count):
+            offset = 4 + i * row_size
+            if offset + row_size > len(buf):
+                break
+            row = MIB_IPADDRROW.from_buffer(buf, offset)
+            ip_bytes = row.dwAddr.to_bytes(4, byteorder="little")
+            ip_str = socket.inet_ntop(socket.AF_INET, ip_bytes)
+            if ip_str and ip_str not in ips:
+                ips.append(ip_str)
+    except Exception:
+        return []
+    return ips
+
+
 def get_remote_vpn_ip() -> str | None:
-    """Detect active Tailscale / NetBird CGNAT IPv4 (100.64.0.0/10) for away-from-home access."""
+    """Detect active Tailscale / NetBird CGNAT IPv4 (100.64.0.0/10) with 30s cache & zero subprocesses."""
+    now = time.monotonic()
+    if (now - _vpn_cache["ts"]) < 30.0:
+        return _vpn_cache["ip"]
+
+    found: str | None = None
     try:
         candidates: list[str] = []
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
@@ -31,26 +82,15 @@ def get_remote_vpn_ip() -> str | None:
             if ip not in candidates:
                 candidates.append(ip)
         found = _extract_cgnat_ip(candidates)
-        if found:
-            return found
     except Exception:
-        pass
+        found = None
 
-    if sys.platform == "win32":
-        try:
-            res = subprocess.run(
-                ["ipconfig"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            match = _CGNAT_RE.search(res.stdout or "")
-            if match:
-                return match.group(1)
-        except Exception:
-            pass
-    return None
+    if found is None and sys.platform == "win32":
+        found = _extract_cgnat_ip(_get_win32_adapter_ipv4s())
+
+    _vpn_cache["ts"] = now
+    _vpn_cache["ip"] = found
+    return found
 
 
 def build_pairing_payload(config: ConfigManager) -> PairingPayload:
